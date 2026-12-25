@@ -1,0 +1,12 @@
+{
+  "id": "monorepo-architect",
+  "name": "monorepo-architect",
+  "version": "1.0.0",
+  "description": "Design monorepo structure, build systems, and dependency boundaries using Nx, Turborepo, Bazel, or Lerna. Use when setting up a monorepo, optimizing builds, or scaling development workflows.",
+  "category": "architecture",
+  "tags": [
+    "monorepo"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

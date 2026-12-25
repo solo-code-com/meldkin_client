@@ -1,0 +1,12 @@
+{
+  "id": "c-pro",
+  "name": "c-pro",
+  "version": "1.0.0",
+  "description": "Write efficient C code with proper memory management, pointer arithmetic, and system calls. Handles embedded systems, kernel modules, and performance-critical code. Use for C optimization, memory issues, or system programming.",
+  "category": "development",
+  "tags": [
+    "c"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

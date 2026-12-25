@@ -1,0 +1,14 @@
+{
+  "id": "application-performance-performance-optimization",
+  "name": "application-performance-performance-optimization",
+  "version": "1.0.0",
+  "description": "Optimize end-to-end application performance with profiling, observability, and backend/frontend tuning. Use when coordinating performance optimization across the stack.",
+  "category": "infrastructure",
+  "tags": [
+    "application",
+    "performance",
+    "optimization"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

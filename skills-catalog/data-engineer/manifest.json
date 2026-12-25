@@ -1,0 +1,12 @@
+{
+  "id": "data-engineer",
+  "name": "data-engineer",
+  "version": "1.0.0",
+  "description": "Build scalable data pipelines, modern data warehouses, and real-time streaming architectures. Implements Apache Spark, dbt, Airflow, and cloud-native data platforms. Use for data pipeline design, analytics infrastructure, or modern data stack implementation.",
+  "category": "data-ai",
+  "tags": [
+    "data"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

@@ -1,0 +1,13 @@
+{
+  "id": "devops-troubleshooter",
+  "name": "devops-troubleshooter",
+  "version": "1.0.0",
+  "description": "Expert DevOps troubleshooter specializing in rapid incident response, advanced debugging, and modern observability. Masters log analysis, distributed tracing, Kubernetes debugging, performance optimization, and root cause analysis. Handles production outages, system reliability, and preventive monitoring. Use for debugging, incident response, or system troubleshooting.",
+  "category": "infrastructure",
+  "tags": [
+    "devops",
+    "troubleshooter"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

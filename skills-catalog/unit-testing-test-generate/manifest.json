@@ -1,0 +1,14 @@
+{
+  "id": "unit-testing-test-generate",
+  "name": "unit-testing-test-generate",
+  "version": "1.0.0",
+  "description": "Generate comprehensive, maintainable unit tests across languages with strong coverage and edge case focus.",
+  "category": "testing",
+  "tags": [
+    "unit",
+    "testing",
+    "generate"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

@@ -1,0 +1,13 @@
+{
+  "id": "cicd-automation-workflow-automate",
+  "name": "cicd-automation-workflow-automate",
+  "version": "1.0.0",
+  "description": "Design efficient CI/CD pipelines, GitHub Actions workflows, and automated development processes that reduce manual work and accelerate delivery while maintaining quality and security. Use when creating or improving build, test, and deployment automation.",
+  "category": "infrastructure",
+  "tags": [
+    "cicd",
+    "automate"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

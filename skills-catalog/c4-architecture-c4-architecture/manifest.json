@@ -1,0 +1,13 @@
+{
+  "id": "c4-architecture-c4-architecture",
+  "name": "c4-architecture-c4-architecture",
+  "version": "1.0.0",
+  "description": "Generate comprehensive C4 architecture documentation for an existing repository/codebase using a bottom-up analysis approach.",
+  "category": "architecture",
+  "tags": [
+    "c4",
+    "architecture"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

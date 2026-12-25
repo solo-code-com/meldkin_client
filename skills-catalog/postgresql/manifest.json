@@ -1,0 +1,14 @@
+{
+  "id": "postgresql",
+  "name": "postgresql",
+  "version": "1.0.0",
+  "description": "Design a PostgreSQL-specific schema. Covers best-practices, data types, indexing, constraints, performance patterns, and advanced features",
+  "category": "data-ai",
+  "tags": [
+    "postgresql",
+    "postgres",
+    "sql"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

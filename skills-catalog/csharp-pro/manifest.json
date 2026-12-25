@@ -1,0 +1,12 @@
+{
+  "id": "csharp-pro",
+  "name": "csharp-pro",
+  "version": "1.0.0",
+  "description": "Write modern C# code with advanced features like records, pattern matching, and async/await. Optimizes .NET applications, implements enterprise patterns, and ensures comprehensive testing. Use for C# refactoring, performance optimization, or complex .NET solutions.",
+  "category": "development",
+  "tags": [
+    "csharp"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

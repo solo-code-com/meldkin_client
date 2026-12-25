@@ -622,8 +622,8 @@ mod tests {
         let loaded = load_skills(&[repo_catalog], None);
         assert_eq!(
             loaded.len(),
-            37,
-            "expected 2 original + 35 curated MIT skills"
+            65,
+            "expected 2 original + 63 curated MIT skills"
         );
 
         let default_enabled: Vec<&str> = loaded

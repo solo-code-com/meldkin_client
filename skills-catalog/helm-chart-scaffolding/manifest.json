@@ -1,0 +1,15 @@
+{
+  "id": "helm-chart-scaffolding",
+  "name": "helm-chart-scaffolding",
+  "version": "1.0.0",
+  "description": "Design, organize, and manage Helm charts for templating and packaging Kubernetes applications with reusable configurations. Use when creating Helm charts, packaging Kubernetes applications, or implementing templated deployments.",
+  "category": "infrastructure",
+  "tags": [
+    "helm",
+    "kubernetes",
+    "k8s",
+    "chart"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}
