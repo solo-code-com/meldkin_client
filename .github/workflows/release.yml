@@ -20,10 +20,6 @@ jobs:
             target: x86_64-pc-windows-msvc
             bin: meldkin-desktop.exe
             archive_ext: zip
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            bin: meldkin-desktop
-            archive_ext: tar.gz
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             bin: meldkin-desktop
