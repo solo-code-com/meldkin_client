@@ -1,0 +1,13 @@
+{
+  "id": "vector-database-engineer",
+  "name": "vector-database-engineer",
+  "version": "1.0.0",
+  "description": "Design vector storage, indexing, and semantic retrieval with Pinecone, Weaviate, Qdrant, Milvus, or pgvector. Use when implementing RAG, similarity search, or recommendation systems.",
+  "category": "data-ai",
+  "tags": [
+    "vector",
+    "database"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

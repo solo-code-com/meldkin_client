@@ -1,0 +1,14 @@
+{
+  "id": "frontend-security-coder",
+  "name": "frontend-security-coder",
+  "version": "1.0.0",
+  "description": "Expert in secure frontend coding practices specializing in XSS prevention, output sanitization, and client-side security patterns. Use for frontend security implementations or client-side security code reviews.",
+  "category": "security",
+  "tags": [
+    "frontend",
+    "security",
+    "coder"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

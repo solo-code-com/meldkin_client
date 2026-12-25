@@ -1,0 +1,14 @@
+{
+  "id": "security-scanning-security-dependencies",
+  "name": "security-scanning-security-dependencies",
+  "version": "1.0.0",
+  "description": "Scan project dependencies across ecosystems for vulnerabilities, generate SBOMs, assess supply chain risk, and recommend remediation. Use when auditing dependency security or producing an SBOM.",
+  "category": "security",
+  "tags": [
+    "security",
+    "scanning",
+    "dependencies"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

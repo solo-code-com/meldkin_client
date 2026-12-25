@@ -1,0 +1,12 @@
+{
+  "id": "javascript-pro",
+  "name": "javascript-pro",
+  "version": "1.0.0",
+  "description": "Master modern JavaScript with ES6+, async patterns, and Node.js APIs. Handles promises, event loops, and browser/Node compatibility. Use for JavaScript optimization, async debugging, or complex JS patterns.",
+  "category": "development",
+  "tags": [
+    "javascript"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

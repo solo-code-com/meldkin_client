@@ -1,0 +1,12 @@
+{
+  "id": "debugger",
+  "name": "debugger",
+  "version": "1.0.0",
+  "description": "Debugging specialist for errors, test failures, and unexpected behavior. Use proactively when encountering any issues.",
+  "category": "development",
+  "tags": [
+    "debugger"
+  ],
+  "default_enabled": true,
+  "tier": "free"
+}

@@ -1,0 +1,14 @@
+{
+  "id": "code-review",
+  "name": "Code Review",
+  "version": "1.0.0",
+  "description": "Structured read-only code review focused on correctness, security, and maintainability.",
+  "tags": ["review", "quality", "security"],
+  "default_enabled": true,
+  "tier": "free",
+  "required_tools": [
+    "git_audit",
+    "read_file_lines",
+    "search_code"
+  ]
+}

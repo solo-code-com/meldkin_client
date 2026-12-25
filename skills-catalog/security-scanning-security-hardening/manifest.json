@@ -1,0 +1,14 @@
+{
+  "id": "security-scanning-security-hardening",
+  "name": "security-scanning-security-hardening",
+  "version": "1.0.0",
+  "description": "Coordinate multi-layer security scanning and hardening across application, infrastructure, and compliance controls.",
+  "category": "security",
+  "tags": [
+    "security",
+    "scanning",
+    "hardening"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

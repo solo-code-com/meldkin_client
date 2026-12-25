@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/meldkin-protocol",
+    "crates/meldkin-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+rust-version = "1.80"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "process", "fs", "sync", "net", "signal", "io-util"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+rand = "0.8"
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+axum = { version = "0.8", features = ["json", "form", "ws"] }
+rust-embed = "8"
+sha2 = "0.10"
+subtle = "2"
+tower = { version = "0.5", features = ["util"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+directories = "6"
+regex = "1"
+ignore = "0.4"
+grep-searcher = "0.1"
+grep-regex = "0.1"
+tracing = "0.1"
+tempfile = "3"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

@@ -1,0 +1,507 @@
+//! Skill catalog discovery (`SKILL.md` frontmatter + optional `manifest.json`),
+//! `list_skills`, and `get_skill_instructions`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use meldkin_protocol::skill::{SkillInstructionsResponse, SkillManifest, SkillSummary, SkillTier};
+use serde_json::{json, Value};
+
+use crate::security::path_guard::{is_sensitive_relative_path, resolve_path_in_dir};
+use crate::tools::ToolError;
+
+const MAX_SCAN_DEPTH: usize = 3;
+
+/// Loaded skill entry with its directory on disk and enabled state.
+#[derive(Debug, Clone)]
+pub struct LoadedSkill {
+    pub manifest: SkillManifest,
+    pub dir: PathBuf,
+    pub enabled: bool,
+    pub available_resources: Vec<String>,
+}
+
+/// Discovers skills across one or more catalog directories (up to 3 levels deep).
+pub fn load_skills(
+    catalog_dirs: &[PathBuf],
+    enabled_overrides: Option<&HashSet<String>>,
+) -> Vec<LoadedSkill> {
+    let mut by_id: BTreeMap<String, LoadedSkill> = BTreeMap::new();
+
+    for base_dir in catalog_dirs {
+        if !base_dir.is_dir() {
+            continue;
+        }
+        let mut skill_dirs = Vec::new();
+        collect_skill_dirs(base_dir, 0, &mut skill_dirs);
+
+        for skill_dir in skill_dirs {
+            if let Some(loaded) = load_single_skill(&skill_dir, enabled_overrides) {
+                by_id.insert(loaded.manifest.id.clone(), loaded);
+            }
+        }
+    }
+
+    by_id.into_values().collect()
+}
+
+fn collect_skill_dirs(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 0 && dir.join("SKILL.md").is_file() {
+        out.push(dir.to_path_buf());
+        return;
+    }
+    if depth >= MAX_SCAN_DEPTH {
+        return;
+    }
+
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if name == ".git" || name == "node_modules" || name == "target" {
+                continue;
+            }
+            collect_skill_dirs(&entry.path(), depth + 1, out);
+        }
+    }
+}
+
+fn load_single_skill(
+    skill_dir: &Path,
+    enabled_overrides: Option<&HashSet<String>>,
+) -> Option<LoadedSkill> {
+    let skill_md_path = skill_dir.join("SKILL.md");
+    let raw_md = fs::read_to_string(&skill_md_path).ok()?;
+    let frontmatter = parse_frontmatter(&raw_md);
+
+    let dir_id = skill_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("skill")
+        .to_owned();
+
+    let mut manifest = SkillManifest {
+        id: dir_id.clone(),
+        name: frontmatter.name.unwrap_or_else(|| dir_id.clone()),
+        version: frontmatter.version.unwrap_or_else(|| "0.1.0".to_owned()),
+        description: frontmatter.description.unwrap_or_default(),
+        category: frontmatter.category,
+        tags: frontmatter.tags,
+        default_enabled: false,
+        tier: SkillTier::Free,
+        required_tools: Vec::new(),
+        allowed_tools: frontmatter.allowed_tools,
+    };
+
+    let manifest_path = skill_dir.join("manifest.json");
+    if manifest_path.is_file() {
+        if let Ok(raw_json) = fs::read_to_string(&manifest_path) {
+            if let Ok(parsed) = serde_json::from_str::<SkillManifest>(&raw_json) {
+                manifest.id = parsed.id;
+                manifest.name = parsed.name;
+                manifest.version = parsed.version;
+                manifest.description = parsed.description;
+                if parsed.category.is_some() {
+                    manifest.category = parsed.category;
+                }
+                if !parsed.tags.is_empty() {
+                    manifest.tags = parsed.tags;
+                }
+                manifest.default_enabled = parsed.default_enabled;
+                manifest.tier = parsed.tier;
+                if !parsed.required_tools.is_empty() {
+                    manifest.required_tools = parsed.required_tools;
+                }
+                if !parsed.allowed_tools.is_empty() {
+                    manifest.allowed_tools = parsed.allowed_tools;
+                }
+            }
+        }
+    }
+
+    let enabled = match enabled_overrides {
+        Some(set) => set.contains(&manifest.id),
+        None => manifest.default_enabled,
+    };
+
+    let available_resources = list_references(skill_dir);
+
+    Some(LoadedSkill {
+        manifest,
+        dir: skill_dir.to_path_buf(),
+        enabled,
+        available_resources,
+    })
+}
+
+fn list_references(skill_dir: &Path) -> Vec<String> {
+    let refs_dir = skill_dir.join("references");
+    if !refs_dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    collect_files_recursive(skill_dir, &refs_dir, &mut out);
+    out.sort();
+    out
+}
+
+fn collect_files_recursive(skill_root: &Path, dir: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_files_recursive(skill_root, &path, out);
+        } else if ft.is_file() {
+            if let Ok(rel) = path.strip_prefix(skill_root) {
+                if !is_sensitive_relative_path(rel) {
+                    out.push(rel.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct FrontmatterData {
+    name: Option<String>,
+    description: Option<String>,
+    version: Option<String>,
+    category: Option<String>,
+    tags: Vec<String>,
+    allowed_tools: Vec<String>,
+}
+
+/// Lightweight YAML frontmatter parser supporting single-line scalars,
+/// multi-line indented values, inline lists (`[a, b]`), and block lists (`- item`).
+fn parse_frontmatter(markdown: &str) -> FrontmatterData {
+    let mut data = FrontmatterData::default();
+    let normalized = markdown.replace("\r\n", "\n");
+    let mut lines = normalized.lines();
+
+    let Some(first) = lines.next() else {
+        return data;
+    };
+    if first.trim() != "---" {
+        return data;
+    }
+
+    let mut fm_lines = Vec::new();
+    let mut found_end = false;
+    for line in lines {
+        if line.trim() == "---" {
+            found_end = true;
+            break;
+        }
+        fm_lines.push(line);
+    }
+    if !found_end {
+        return data;
+    }
+
+    let mut current_key: Option<String> = None;
+    let mut current_scalar_parts: Vec<String> = Vec::new();
+    let mut current_list: Vec<String> = Vec::new();
+    let mut in_list = false;
+
+    let flush_key = |data: &mut FrontmatterData,
+                     key: Option<String>,
+                     scalar_parts: &mut Vec<String>,
+                     list: &mut Vec<String>,
+                     in_list: bool| {
+        let Some(k) = key else {
+            scalar_parts.clear();
+            list.clear();
+            return;
+        };
+        if in_list {
+            let items = std::mem::take(list);
+            match k.as_str() {
+                "allowed-tools" | "allowed_tools" => data.allowed_tools = items,
+                "tags" => data.tags = items,
+                _ => {}
+            }
+            scalar_parts.clear();
+            return;
+        }
+
+        let joined = scalar_parts.join(" ").trim().to_owned();
+        scalar_parts.clear();
+        if joined.is_empty() {
+            return;
+        }
+        match k.as_str() {
+            "name" => data.name = Some(joined),
+            "description" => data.description = Some(joined),
+            "version" => data.version = Some(joined),
+            "category" => data.category = Some(joined),
+            "allowed-tools" | "allowed_tools" => {
+                data.allowed_tools = parse_inline_or_delimited_list(&joined);
+            }
+            "tags" => {
+                data.tags = parse_inline_or_delimited_list(&joined);
+            }
+            _ => {}
+        }
+    };
+
+    for raw_line in fm_lines {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let is_indented = raw_line.starts_with(' ') || raw_line.starts_with('\t');
+        if is_indented {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                in_list = true;
+                current_list.push(unquote(item.trim()));
+            } else if current_key.as_deref() == Some("metadata") {
+                // Nested metadata subkey (e.g. `  version: "1.0.0"`).
+                if let Some((sub_k, sub_v)) = trimmed.split_once(':') {
+                    if sub_k.trim() == "version" && data.version.is_none() {
+                        let v = unquote(sub_v.trim());
+                        if !v.is_empty() {
+                            data.version = Some(v);
+                        }
+                    }
+                }
+            } else if current_key.is_some() && !in_list {
+                current_scalar_parts.push(unquote(trimmed));
+            }
+            continue;
+        }
+
+        if let Some((k, v)) = raw_line.split_once(':') {
+            flush_key(
+                &mut data,
+                current_key.take(),
+                &mut current_scalar_parts,
+                &mut current_list,
+                in_list,
+            );
+            in_list = false;
+
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim();
+            current_key = Some(key);
+
+            if val.starts_with('[') && val.ends_with(']') {
+                in_list = true;
+                current_list = parse_inline_or_delimited_list(val);
+            } else if !matches!(val, "" | "|" | ">" | "|-" | ">-") {
+                current_scalar_parts.push(unquote(val));
+            }
+        }
+    }
+
+    flush_key(
+        &mut data,
+        current_key.take(),
+        &mut current_scalar_parts,
+        &mut current_list,
+        in_list,
+    );
+
+    data
+}
+
+fn unquote(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        trimmed[1..trimmed.len() - 1].to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn parse_inline_or_delimited_list(raw: &str) -> Vec<String> {
+    let inner = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    if inner.contains(',') {
+        inner
+            .split(',')
+            .map(unquote)
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        inner
+            .split_whitespace()
+            .map(unquote)
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+}
+
+pub fn list_skills(skills: &[LoadedSkill]) -> Value {
+    let summaries: Vec<SkillSummary> = skills
+        .iter()
+        .filter(|s| s.enabled)
+        .map(|s| SkillSummary::from(&s.manifest))
+        .collect();
+    json!({ "skills": summaries })
+}
+
+pub fn get_skill_instructions(
+    skills: &[LoadedSkill],
+    skill_id: &str,
+    resource_path: Option<&str>,
+) -> Result<Value, ToolError> {
+    let skill = skills
+        .iter()
+        .find(|s| s.enabled && s.manifest.id == skill_id)
+        .ok_or_else(|| {
+            ToolError::InvalidParams(format!("skill '{skill_id}' is not found or not enabled"))
+        })?;
+
+    let (instructions, resolved_resource) = match resource_path {
+        Some(rel) if !rel.trim().is_empty() => {
+            let safe_path = resolve_path_in_dir(&skill.dir, rel)?;
+            let text = fs::read_to_string(&safe_path).map_err(|err| {
+                ToolError::InvalidParams(format!("unable to read skill resource '{rel}': {err}"))
+            })?;
+            (text, Some(rel.trim().replace('\\', "/")))
+        }
+        _ => {
+            let text = fs::read_to_string(skill.dir.join("SKILL.md"))?;
+            (text, None)
+        }
+    };
+
+    let resp = SkillInstructionsResponse {
+        id: skill.manifest.id.clone(),
+        name: skill.manifest.name.clone(),
+        version: skill.manifest.version.clone(),
+        instructions,
+        available_resources: skill.available_resources.clone(),
+        resource_path: resolved_resource,
+    };
+
+    serde_json::to_value(resp)
+        .map_err(|err| ToolError::InvalidParams(format!("serialize skill response: {err}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::path_guard::PathGuardError;
+
+    #[test]
+    fn loads_skill_md_only_with_multiline_description_and_three_level_nesting() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nested_skill = dir.path().join("pack-a").join("skills").join("my-skill");
+        fs::create_dir_all(nested_skill.join("references")).expect("create refs");
+        fs::write(
+            nested_skill.join("SKILL.md"),
+            "---\nname: My Skill\ndescription: |\n  First line of description\n  second line here.\nallowed-tools:\n  - read_file\n  - search_code\nmetadata:\n  version: \"1.2.3\"\n---\n\n# Body\nFollow these steps.\n",
+        )
+        .expect("write SKILL.md");
+        fs::write(
+            nested_skill.join("references/guide.md"),
+            "# Guide\nDetails.",
+        )
+        .expect("write guide");
+
+        let mut enabled = HashSet::new();
+        enabled.insert("my-skill".to_owned());
+
+        let skills = load_skills(&[dir.path().to_path_buf()], Some(&enabled));
+        assert_eq!(skills.len(), 1);
+        let s = &skills[0];
+        assert_eq!(s.manifest.id, "my-skill");
+        assert_eq!(s.manifest.name, "My Skill");
+        assert_eq!(s.manifest.version, "1.2.3");
+        assert_eq!(
+            s.manifest.description,
+            "First line of description second line here."
+        );
+        assert_eq!(s.manifest.allowed_tools, vec!["read_file", "search_code"]);
+        assert_eq!(s.available_resources, vec!["references/guide.md"]);
+
+        let list_val = list_skills(&skills);
+        assert_eq!(list_val["skills"].as_array().expect("skills").len(), 1);
+
+        let instr = get_skill_instructions(&skills, "my-skill", None).expect("instructions");
+        assert!(instr["instructions"]
+            .as_str()
+            .expect("instr")
+            .contains("Follow these steps."));
+        assert_eq!(instr["available_resources"][0], "references/guide.md");
+
+        let ref_doc = get_skill_instructions(&skills, "my-skill", Some("references/guide.md"))
+            .expect("reference");
+        assert_eq!(ref_doc["resource_path"], "references/guide.md");
+        assert!(ref_doc["instructions"]
+            .as_str()
+            .expect("ref")
+            .contains("# Guide"));
+    }
+
+    #[test]
+    fn merges_manifest_json_and_blocks_resource_traversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join("code-review");
+        fs::create_dir_all(&skill_dir).expect("create skill dir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Old Name\ndescription: Short\n---\n\nReview code.\n",
+        )
+        .expect("write SKILL.md");
+        fs::write(
+            skill_dir.join("manifest.json"),
+            r#"{
+                "id": "code-review",
+                "name": "Code Review Pro",
+                "version": "2.0.0",
+                "description": "Merged description",
+                "category": "quality",
+                "tags": ["review", "security"],
+                "default_enabled": true,
+                "tier": "pro",
+                "required_tools": ["git_audit"]
+            }"#,
+        )
+        .expect("write manifest.json");
+        fs::write(dir.path().join("secret.txt"), "top secret").expect("write outside");
+
+        let skills = load_skills(&[dir.path().to_path_buf()], None);
+        assert_eq!(skills.len(), 1);
+        assert!(skills[0].enabled);
+        assert_eq!(skills[0].manifest.name, "Code Review Pro");
+        assert_eq!(skills[0].manifest.tier, SkillTier::Pro);
+        assert_eq!(skills[0].manifest.category.as_deref(), Some("quality"));
+        assert_eq!(skills[0].manifest.required_tools, vec!["git_audit"]);
+
+        let err = get_skill_instructions(&skills, "code-review", Some("../secret.txt"))
+            .expect_err("must block traversal");
+        assert!(matches!(
+            err,
+            ToolError::PathGuard(PathGuardError::InvalidRelativePath(_))
+        ));
+    }
+}

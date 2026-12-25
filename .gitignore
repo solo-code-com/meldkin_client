@@ -1,0 +1,95 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.pytest_temp*/
+# External tool state and a pytest temp dir left by a run whose TMPDIR was not writable.
+.commandcode/
+.pytest-tmp/
+# Left behind by a pytest run whose TMPDIR was not writable (owned by another SID).
+pytest-of-*/
+tmp????????/
+.ruff_cache/
+.coverage
+coverage.json
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+tools/_version.py
+
+# Node
+node_modules/
+
+# NOTE: .opencode/opencode.json is GENERATED (see the mirror block below);
+# the root opencode.json is tracked and stays v1-safe for Kilo Code.
+
+# Environment secrets
+.env
+.env.*
+!.env.template
+
+# Harness per-project config
+**/.solocode/*
+# Exclude each entry rather than the directory itself: a trailing-slash pattern
+# makes git skip the whole directory, which kills every negation below it.
+# The deploy template must ship with a clone; deploy.py reads it as the source
+# for a target's .solocode/executor-config.json.
+!.solocode/executor-config.json
+# Legacy codex -o scratch file, once written to the repo root by older
+# free_delegate versions. Nothing writes there now; this keeps a stale copy
+# from being committed if one is still lying around.
+.solocode-free-last-message.txt
+# Local gate state. Never ship a target whose write gate is already off.
+.solocode/executor-mode
+
+# Claude Code personal overrides (generated locally, not committed)
+.claude/settings.local.json
+
+# Reference repos — upstream projects unpacked alongside the harness for
+# study. Never committed. Ignoring them also keeps ruff out (it honours
+# .gitignore), which is why they belong here rather than in .ruff.toml.
+/agentic-awesome-skills-main/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/*
+!.vscode/settings.json
+!.vscode/mcp.json
+.idea/
+
+# Reference checkouts of upstream projects — read for review, never part of the
+# harness. They have no .git of their own, so without these entries a plain
+# `git add -A` would swallow them into harness history.
+deepseek-harness-master/
+open-code-review-main/
+antigravity-sdk-python-main/
+# learn-harness-engineering-main/ is a reference checkout. Extra reason it
+# belongs here: ruff honours .gitignore, so without this entry `ruff check .`
+# lints the vendored course's Python files and fails the checklist gate.
+learn-harness-engineering-main/
+
+
+# Local reference document kept on disk, not part of the harness or the project.
+# Promote it with `git add -f` after removing this rule if it should be tracked.
+agents_md_complete_sdlc_guide_for_ai_agents.md
+
+# Local temp dirs left by the Windows sandbox (deny ACLs; empty, unremovable).
+# They are not source and must not be scanned by git.
+guard-exec-off-*/
+secretpat-exec-off-*/
+tmp9n2i6nev/
+
+# Tool-output spill files: worker output too large for the model's budget. Written
+# inside the repo because `read_file` refuses anything outside it, swept on write.
+.harness-tmp/
+
+# Rust / Cargo (keep Cargo.lock tracked because workspace builds binaries)
+/target/
+**/*.rs.bk
+*.pdb

@@ -1,0 +1,14 @@
+{
+  "id": "backend-security-coder",
+  "name": "backend-security-coder",
+  "version": "1.0.0",
+  "description": "Expert in secure backend coding practices specializing in input validation, authentication, and API security. Use for backend security implementations or security code reviews.",
+  "category": "security",
+  "tags": [
+    "backend",
+    "security",
+    "coder"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

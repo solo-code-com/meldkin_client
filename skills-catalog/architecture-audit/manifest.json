@@ -1,0 +1,15 @@
+{
+  "id": "architecture-audit",
+  "name": "Architecture Audit",
+  "version": "1.0.0",
+  "description": "Map workspace boundaries, module dependencies, and coupling risks using read-only exploration.",
+  "tags": ["architecture", "audit", "design"],
+  "default_enabled": true,
+  "tier": "free",
+  "required_tools": [
+    "list_roots",
+    "find_files",
+    "list_symbols",
+    "read_code_batch"
+  ]
+}

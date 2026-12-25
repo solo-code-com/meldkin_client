@@ -1,0 +1,12 @@
+{
+  "id": "bash-pro",
+  "name": "bash-pro",
+  "version": "1.0.0",
+  "description": "Master of defensive Bash scripting for production automation, CI/CD pipelines, and system utilities. Expert in safe, portable, and testable shell scripts.",
+  "category": "development",
+  "tags": [
+    "bash"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

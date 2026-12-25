@@ -1,0 +1,12 @@
+{
+  "id": "frontend-developer",
+  "name": "frontend-developer",
+  "version": "1.0.0",
+  "description": "Build React components, implement responsive layouts, and handle client-side state management. Masters React 19, Next.js 15, and modern frontend architecture. Optimizes performance and ensures accessibility. Use when creating UI components or fixing frontend issues.",
+  "category": "development",
+  "tags": [
+    "frontend"
+  ],
+  "default_enabled": false,
+  "tier": "free"
+}

@@ -1,0 +1,15 @@
+{
+  "id": "code-refactoring-refactor-clean",
+  "name": "code-refactoring-refactor-clean",
+  "version": "1.0.0",
+  "description": "Refactor code with clean code principles, SOLID design patterns, and modern software engineering practices to improve quality, maintainability, and performance. Use when cleaning up or restructuring existing code.",
+  "category": "development",
+  "tags": [
+    "code",
+    "refactoring",
+    "refactor",
+    "clean"
+  ],
+  "default_enabled": true,
+  "tier": "free"
+}
