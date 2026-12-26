@@ -199,14 +199,14 @@
 
     const tbody = document.getElementById('skills-tbody');
     tbody.replaceChildren();
-    filtered.forEach((s) => {
+    filtered.slice(0, 120).forEach((s) => {
       const tr = document.createElement('tr');
       const tdName = document.createElement('td');
       const title = document.createElement('strong');
       title.textContent = s.name;
       const idSpan = document.createElement('div');
       idSpan.className = 'muted';
-      idSpan.textContent = s.id;
+      idSpan.textContent = s.installed === false ? `${s.id} (remote)` : s.id;
       tdName.append(title, idSpan);
 
       const tdCat = document.createElement('td');
@@ -228,6 +228,9 @@
       chk.checked = Boolean(s.enabled);
       chk.onchange = async () => {
         try {
+          if (chk.checked && s.installed === false) {
+            showToast(`Downloading '${s.id}'...`);
+          }
           await api('/api/skills/toggle', {
             method: 'POST',
             body: JSON.stringify({ skill_id: s.id, enabled: chk.checked }),

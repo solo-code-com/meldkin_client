@@ -315,6 +315,15 @@ pub fn total_indexed_skills(paths: &AppPaths) -> usize {
     list_packs(paths).iter().map(|p| p.skill_count).sum()
 }
 
+/// Returns all indexed skills across all imported packs.
+pub fn list_all_indexed_skills(paths: &AppPaths) -> Vec<IndexedPackSkill> {
+    let mut out = Vec::new();
+    for pack in list_packs(paths) {
+        out.extend(load_pack_index(paths, &pack.id));
+    }
+    out
+}
+
 /// Scores and returns top matching indexed skills from imported packs for `query`.
 pub fn search_pack_skills(
     paths: &AppPaths,

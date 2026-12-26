@@ -683,21 +683,46 @@ struct SkillDto {
     tier: meldkin_protocol::skill::SkillTier,
     references_count: usize,
     enabled: bool,
+    installed: bool,
+}
+
+fn build_skill_dtos(state: &DashboardState) -> Vec<SkillDto> {
+    let skills = state.store.tool_context().skills_snapshot();
+    let mut seen = std::collections::HashSet::new();
+    let mut dtos: Vec<SkillDto> = skills
+        .iter()
+        .map(|s| {
+            seen.insert(s.manifest.id.clone());
+            SkillDto {
+                id: s.manifest.id.clone(),
+                name: s.manifest.name.clone(),
+                category: s.manifest.category.clone(),
+                tier: s.manifest.tier,
+                references_count: s.available_resources.len(),
+                enabled: s.enabled,
+                installed: true,
+            }
+        })
+        .collect();
+
+    for pack_skill in skill_packs::list_all_indexed_skills(state.store.paths()) {
+        if seen.insert(pack_skill.id.clone()) {
+            dtos.push(SkillDto {
+                id: pack_skill.id,
+                name: pack_skill.name,
+                category: Some(pack_skill.category),
+                tier: meldkin_protocol::skill::SkillTier::Free,
+                references_count: 0,
+                enabled: false,
+                installed: false,
+            });
+        }
+    }
+    dtos
 }
 
 async fn get_skills(State(state): State<DashboardState>) -> Json<Value> {
-    let skills = state.store.tool_context().skills_snapshot();
-    let dtos: Vec<SkillDto> = skills
-        .iter()
-        .map(|s| SkillDto {
-            id: s.manifest.id.clone(),
-            name: s.manifest.name.clone(),
-            category: s.manifest.category.clone(),
-            tier: s.manifest.tier,
-            references_count: s.available_resources.len(),
-            enabled: s.enabled,
-        })
-        .collect();
+    let dtos = build_skill_dtos(&state);
     Json(json!({ "skills": dtos }))
 }
 
@@ -712,21 +737,26 @@ async fn post_toggle_skill(
     State(state): State<DashboardState>,
     Json(body): Json<ToggleSkillBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let updated = state
+    if body.enabled {
+        let already_local = state
+            .store
+            .tool_context()
+            .skills_snapshot()
+            .iter()
+            .any(|s| s.manifest.id == body.skill_id);
+        if !already_local {
+            skill_packs::fetch_skill_from_packs(state.store.paths(), &body.skill_id)
+                .await
+                .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))))?;
+            state.store.refresh_skills_from_disk();
+        }
+    }
+
+    state
         .store
         .toggle_skill(&body.skill_id, body.enabled)
         .map_err(config_err_to_http)?;
-    let dtos: Vec<SkillDto> = updated
-        .into_iter()
-        .map(|s| SkillDto {
-            id: s.manifest.id,
-            name: s.manifest.name,
-            category: s.manifest.category,
-            tier: s.manifest.tier,
-            references_count: s.available_resources.len(),
-            enabled: s.enabled,
-        })
-        .collect();
+    let dtos = build_skill_dtos(&state);
     Ok(Json(json!({ "skills": dtos })))
 }
 
