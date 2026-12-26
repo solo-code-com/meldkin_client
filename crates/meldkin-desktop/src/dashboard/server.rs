@@ -130,10 +130,19 @@ pub fn build_router(state: DashboardState) -> Router {
 /// Binds to `127.0.0.1:<port>` and serves the dashboard until `shutdown_rx` becomes `true`.
 pub async fn serve(
     state: DashboardState,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<()> {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, state.port));
     let listener = TcpListener::bind(addr).await?;
+    serve_with_listener(listener, state, shutdown_rx).await
+}
+
+/// Serves the dashboard on an already-bound `TcpListener` until `shutdown_rx` becomes `true`.
+pub async fn serve_with_listener(
+    listener: TcpListener,
+    state: DashboardState,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
     let router = build_router(state);
 
     axum::serve(listener, router)

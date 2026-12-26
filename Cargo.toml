@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/meldkin-protocol",
     "crates/meldkin-desktop",
+    "crates/meldkin-tauri",
 ]
 
 [workspace.package]
