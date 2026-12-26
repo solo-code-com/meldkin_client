@@ -36,6 +36,7 @@
       connect_title: "Connect AI Web",
       connect_sub: "Add this single MCP endpoint to your AI client after pasting your Device Token in Settings.",
       copy_url: "Copy URL",
+      pair_account: "Connect Meldkin Account",
       recent_activity: "Recent Activity",
       view_all: "View all",
       roots_title: "Workspace Roots",

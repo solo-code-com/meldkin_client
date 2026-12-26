@@ -9,9 +9,9 @@ use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::header::{CONTENT_TYPE, HOST};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
-use axum::response::{Html, IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{delete, get, post};
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use rand::RngCore;
 use rust_embed::RustEmbed;
 use serde::{Deserialize, Serialize};
@@ -54,6 +54,12 @@ pub fn generate_dashboard_token() -> String {
     out
 }
 
+#[derive(Debug, Clone)]
+pub struct PendingPair {
+    pub state: String,
+    pub expires_at: std::time::Instant,
+}
+
 /// Shared state passed to all dashboard handlers and middleware.
 #[derive(Clone)]
 pub struct DashboardState {
@@ -62,6 +68,7 @@ pub struct DashboardState {
     pub relay_state_rx: watch::Receiver<RelayConnectionState>,
     pub port: u16,
     pub token: String,
+    pub pending_pair: Arc<std::sync::Mutex<Option<PendingPair>>>,
 }
 
 impl DashboardState {
@@ -77,6 +84,7 @@ impl DashboardState {
             relay_state_rx,
             port,
             token: generate_dashboard_token(),
+            pending_pair: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }
@@ -87,6 +95,7 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/status", get(get_status))
         .route("/kill-switch", post(post_kill_switch))
         .route("/config", get(get_config).post(post_config))
+        .route("/pair/start", post(post_pair_start))
         .route("/roots", get(get_roots).post(post_roots))
         .route("/roots/browse", post(post_browse_root))
         .route("/roots/{id}", delete(delete_root))
@@ -112,6 +121,7 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/assets/styles.css", get(serve_css))
         .route("/assets/i18n.js", get(serve_i18n_js))
         .route("/assets/app.js", get(serve_js))
+        .route("/pair/callback", post(post_pair_callback))
         .nest("/api", api_routes)
         .layer(middleware::from_fn_with_state(state.clone(), host_guard))
         .with_state(state)
@@ -345,6 +355,102 @@ async fn post_browse_root() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
         "cancelled": false,
         "path": path.to_string_lossy().into_owned(),
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct PairCallbackForm {
+    state: String,
+    device_token: String,
+}
+
+async fn post_pair_start(State(state): State<DashboardState>) -> Json<Value> {
+    let pair_state = generate_dashboard_token();
+    {
+        let mut slot = state.pending_pair.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = Some(PendingPair {
+            state: pair_state.clone(),
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(300),
+        });
+    }
+    let cfg = state.store.config_snapshot();
+    let base = relay_http_base(&cfg.relay_url);
+    let callback = format!("http://127.0.0.1:{}/pair/callback", state.port);
+    let url = format!(
+        "{base}/account/pair?device_id={}&device_name={}&callback={}&state={}",
+        url_encode_component(&cfg.device_id),
+        url_encode_component(&cfg.device_name),
+        url_encode_component(&callback),
+        url_encode_component(&pair_state),
+    );
+    Json(json!({ "url": url }))
+}
+
+async fn post_pair_callback(
+    State(state): State<DashboardState>,
+    Form(form): Form<PairCallbackForm>,
+) -> Response {
+    let pending = state
+        .pending_pair
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    let Some(p) = pending else {
+        return (StatusCode::BAD_REQUEST, "no pending pairing session").into_response();
+    };
+    if std::time::Instant::now() > p.expires_at {
+        return (StatusCode::BAD_REQUEST, "pairing session expired").into_response();
+    }
+    let req_state = form.state.trim();
+    if p.state.len() != req_state.len()
+        || !bool::from(p.state.as_bytes().ct_eq(req_state.as_bytes()))
+    {
+        return (StatusCode::FORBIDDEN, "invalid pairing state").into_response();
+    }
+
+    let token = form.device_token.trim();
+    if token.is_empty() || token.len() > 256 {
+        return (StatusCode::BAD_REQUEST, "invalid device_token").into_response();
+    }
+
+    if let Err(err) = state.store.update_config(ConfigUpdate {
+        device_token: Some(token.to_owned()),
+        ..Default::default()
+    }) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to save device token: {err}"),
+        )
+            .into_response();
+    }
+    Redirect::to("/?paired=1").into_response()
+}
+
+fn relay_http_base(relay_ws_url: &str) -> String {
+    let trimmed = relay_ws_url.trim().trim_end_matches('/');
+    let without_ws_path = trimmed.strip_suffix("/ws/client").unwrap_or(trimmed);
+    if let Some(rest) = without_ws_path.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = without_ws_path.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        without_ws_path.to_owned()
+    }
+}
+
+fn url_encode_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "windows")]
@@ -1320,6 +1426,84 @@ mod tests {
         assert_eq!(
             app.oneshot(bad_host).await.expect("resp").status(),
             StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn pair_start_and_callback_validate_state_and_persist_token() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let app = build_router(state.clone());
+
+        let start_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        let start_resp = app.clone().oneshot(start_req).await.expect("resp");
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let body: Value = serde_json::from_slice(
+            &to_bytes(start_resp.into_body(), 64 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        let url = body["url"].as_str().expect("url");
+        assert!(url.contains("/account/pair?"));
+        let pair_state = url.split("state=").nth(1).expect("state param").to_owned();
+
+        // Wrong state must be rejected without consuming valid state? (consumed on attempt; test fresh start)
+        let bad_cb = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from("state=wrongstate&device_token=tok-123"))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(bad_cb).await.expect("resp").status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Start again and submit valid callback.
+        let start_req2 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req2");
+        let start_resp2 = app.clone().oneshot(start_req2).await.expect("resp2");
+        let body2: Value = serde_json::from_slice(
+            &to_bytes(start_resp2.into_body(), 64 * 1024)
+                .await
+                .expect("body2"),
+        )
+        .expect("json2");
+        let pair_state2 = body2["url"]
+            .as_str()
+            .expect("url2")
+            .split("state=")
+            .nth(1)
+            .expect("state2");
+        let _ = pair_state;
+
+        let ok_cb = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state2}&device_token=paired-secret-token-xyz"
+            )))
+            .expect("req3");
+        let ok_resp = app.oneshot(ok_cb).await.expect("resp3");
+        assert_eq!(ok_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            state.store.config_snapshot().device_token,
+            "paired-secret-token-xyz"
         );
     }
 }

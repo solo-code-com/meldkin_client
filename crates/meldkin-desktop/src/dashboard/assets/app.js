@@ -745,6 +745,21 @@
     previewEl.scrollIntoView({ block: 'nearest' });
   }
 
+  async function startAccountPairing() {
+    try {
+      const res = await api('/api/pair/start', { method: 'POST', body: '{}' });
+      if (res && res.url) {
+        window.open(res.url, '_blank', 'noopener');
+        showToast('Opened Meldkin pairing page in your browser');
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  document.getElementById('pair-account-btn').addEventListener('click', startAccountPairing);
+  document.getElementById('pair-account-settings-btn').addEventListener('click', startAccountPairing);
+
   document.getElementById('pm-copy-btn').addEventListener('click', async () => {
     if (!currentProjectMemoryMarkdown) return;
     try {
@@ -764,6 +779,10 @@
     updateInboxToolbar();
     await Promise.all([loadStatus(), loadConfig(), loadRoots(), loadSkills(), loadModules(), loadAudit(), loadInbox()]);
     await syncProjectMemoryRoots();
+    if (new URLSearchParams(window.location.search).get('paired') === '1') {
+      showToast('Meldkin account paired and connecting...');
+      window.history.replaceState({}, '', '/');
+    }
     setInterval(() => {
       loadStatus().catch(() => {});
     }, 3000);
