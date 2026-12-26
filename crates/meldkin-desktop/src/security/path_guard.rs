@@ -96,6 +96,20 @@ impl PathGuard {
             .any(|protected| resolved.starts_with(protected))
     }
 
+    /// Returns relative POSIX paths of all protected internal paths located under `root_canon`.
+    pub fn protected_relative_paths_under(&self, root_canon: &Path) -> Vec<String> {
+        let mut out = Vec::new();
+        for protected in &self.protected_paths {
+            if let Ok(rel) = protected.strip_prefix(root_canon) {
+                let norm = rel.to_string_lossy().replace('\\', "/");
+                if !norm.is_empty() {
+                    out.push(norm);
+                }
+            }
+        }
+        out
+    }
+
     /// Returns all configured canonicalized roots.
     pub fn roots(&self) -> &[RootEntry] {
         &self.roots

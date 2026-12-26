@@ -147,6 +147,31 @@ pub fn remove_pack(paths: &AppPaths, pack_id: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Streams an HTTP response body into memory while enforcing `max_bytes` during download.
+pub(crate) async fn read_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(len) = resp.content_length() {
+        if len as usize > max_bytes {
+            return Err(format!("{label} exceeds {max_bytes} byte safety limit"));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|err| format!("failed reading {label}: {err}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label} exceeds {max_bytes} byte safety limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 fn build_http_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
@@ -248,11 +273,9 @@ async fn fetch_pack_index_items(
             format!("https://raw.githubusercontent.com/{owner}/{repo}/{branch}/skills_index.json");
         if let Ok(resp) = client.get(&idx_url).send().await {
             if resp.status().is_success() {
-                let bytes = resp
-                    .bytes()
-                    .await
-                    .map_err(|err| format!("failed reading skills_index.json: {err}"))?;
-                if bytes.len() <= MAX_INDEX_BYTES {
+                if let Ok(bytes) =
+                    read_response_bounded(resp, MAX_INDEX_BYTES, "skills_index.json").await
+                {
                     if let Ok(items) = serde_json::from_slice::<Vec<RawSkillsIndexItem>>(&bytes) {
                         return Ok((branch.to_owned(), items));
                     }
@@ -449,13 +472,7 @@ pub async fn fetch_skill_from_packs(
     if !resp.status().is_success() {
         return Err(format!("GitHub raw returned HTTP {}", resp.status()));
     }
-    let bytes = resp
-        .bytes()
-        .await
-        .map_err(|err| format!("failed reading SKILL.md bytes: {err}"))?;
-    if bytes.len() > MAX_SKILL_MD_BYTES {
-        return Err("SKILL.md exceeds 512 KB limit".to_owned());
-    }
+    let bytes = read_response_bounded(resp, MAX_SKILL_MD_BYTES, "SKILL.md").await?;
     let _ = std::str::from_utf8(&bytes)
         .map_err(|_| "downloaded SKILL.md is not valid UTF-8".to_owned())?;
 

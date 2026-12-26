@@ -416,22 +416,30 @@ async fn post_pair_callback(
     State(state): State<DashboardState>,
     Form(form): Form<PairCallbackForm>,
 ) -> Response {
-    let pending = state
-        .pending_pair
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    let Some(p) = pending else {
-        return (StatusCode::BAD_REQUEST, "no pending pairing session").into_response();
-    };
-    if std::time::Instant::now() > p.expires_at {
-        return (StatusCode::BAD_REQUEST, "pairing session expired").into_response();
-    }
     let req_state = form.state.trim();
-    if p.state.len() != req_state.len()
-        || !bool::from(p.state.as_bytes().ct_eq(req_state.as_bytes()))
-    {
-        return (StatusCode::FORBIDDEN, "invalid pairing state").into_response();
+    let check = {
+        let mut slot = state.pending_pair.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            None => Err((StatusCode::BAD_REQUEST, "no pending pairing session")),
+            Some(p) if std::time::Instant::now() > p.expires_at => {
+                *slot = None;
+                Err((StatusCode::BAD_REQUEST, "pairing session expired"))
+            }
+            Some(p)
+                if p.state.len() != req_state.len()
+                    || !bool::from(p.state.as_bytes().ct_eq(req_state.as_bytes())) =>
+            {
+                // Preserve pending pairing state when a mismatched/forged callback arrives.
+                Err((StatusCode::FORBIDDEN, "invalid pairing state"))
+            }
+            Some(_) => {
+                *slot = None;
+                Ok(())
+            }
+        }
+    };
+    if let Err((status, msg)) = check {
+        return (status, msg).into_response();
     }
 
     let token = form.device_token.trim();
@@ -462,21 +470,24 @@ async fn get_update_status() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
 async fn post_update_apply(
     State(state): State<DashboardState>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let (info, path) = updater::download_and_launch_update()
+    let (info, path, status) = updater::download_and_launch_update()
         .await
         .map_err(|err| (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))))?;
 
-    if let Some(tx) = state.shutdown_tx.clone() {
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-            let _ = tx.send(true);
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-            std::process::exit(0);
-        });
+    if status == updater::UpdateApplyStatus::InstallerLaunched {
+        if let Some(tx) = state.shutdown_tx.clone() {
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                let _ = tx.send(true);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                std::process::exit(0);
+            });
+        }
     }
 
     Ok(Json(json!({
         "ok": true,
+        "status": status,
         "latest_version": info.latest_version,
         "asset_name": info.asset_name,
         "launched_path": path.to_string_lossy().into_owned(),
@@ -1614,7 +1625,7 @@ mod tests {
         assert!(url.contains("/account/pair?"));
         let pair_state = url.split("state=").nth(1).expect("state param").to_owned();
 
-        // Wrong state must be rejected without consuming valid state? (consumed on attempt; test fresh start)
+        // Wrong state must be rejected WITHOUT destroying the valid pending pairing session.
         let bad_cb = Request::builder()
             .method(Method::POST)
             .uri("/pair/callback")
@@ -1627,36 +1638,13 @@ mod tests {
             StatusCode::FORBIDDEN
         );
 
-        // Start again and submit valid callback.
-        let start_req2 = Request::builder()
-            .method(Method::POST)
-            .uri("/api/pair/start")
-            .header(HOST, "127.0.0.1:18099")
-            .header(TOKEN_HEADER, state.token.as_str())
-            .body(Body::empty())
-            .expect("req2");
-        let start_resp2 = app.clone().oneshot(start_req2).await.expect("resp2");
-        let body2: Value = serde_json::from_slice(
-            &to_bytes(start_resp2.into_body(), 64 * 1024)
-                .await
-                .expect("body2"),
-        )
-        .expect("json2");
-        let pair_state2 = body2["url"]
-            .as_str()
-            .expect("url2")
-            .split("state=")
-            .nth(1)
-            .expect("state2");
-        let _ = pair_state;
-
         let ok_cb = Request::builder()
             .method(Method::POST)
             .uri("/pair/callback")
             .header(HOST, "127.0.0.1:18099")
             .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
             .body(Body::from(format!(
-                "state={pair_state2}&device_token=paired-secret-token-xyz"
+                "state={pair_state}&device_token=paired-secret-token-xyz"
             )))
             .expect("req3");
         let ok_resp = app.oneshot(ok_cb).await.expect("resp3");

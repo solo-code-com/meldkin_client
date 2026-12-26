@@ -8,6 +8,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 use crate::security::atomic_io::write_file_atomic;
+use crate::skill_packs::read_response_bounded;
 
 pub const RELEASES_API_URL: &str =
     "https://api.github.com/repos/solo-code-com/meldkin_client/releases/latest";
@@ -15,6 +16,13 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
 const MAX_INSTALLER_BYTES: usize = 150 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateApplyStatus {
+    InstallerLaunched,
+    ManualDownloadReady,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateInfo {
@@ -232,8 +240,9 @@ pub fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> bool {
 }
 
 /// Downloads the latest installer, verifies it against `SHA256SUMS.txt`, writes it atomically,
-/// and launches it. Returns the path to the launched installer or archive.
-pub async fn download_and_launch_update() -> Result<(UpdateInfo, PathBuf), String> {
+/// and launches it when an interactive/native installer is available.
+pub async fn download_and_launch_update() -> Result<(UpdateInfo, PathBuf, UpdateApplyStatus), String>
+{
     let info = check_for_update().await?;
     if !info.update_available {
         return Err("already on the latest version".to_owned());
@@ -266,14 +275,9 @@ pub async fn download_and_launch_update() -> Result<(UpdateInfo, PathBuf), Strin
             sums_resp.status()
         ));
     }
-    let sums_bytes = sums_resp
-        .bytes()
-        .await
-        .map_err(|err| format!("failed reading SHA256SUMS.txt: {err}"))?;
-    if sums_bytes.len() > MAX_SHA256SUMS_BYTES {
-        return Err("SHA256SUMS.txt exceeds size limit".to_owned());
-    }
-    let sums_text = String::from_utf8(sums_bytes.to_vec())
+    let sums_bytes =
+        read_response_bounded(sums_resp, MAX_SHA256SUMS_BYTES, "SHA256SUMS.txt").await?;
+    let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_owned())?;
     let expected_hash = parse_sha256_for_asset(&sums_text, asset_name)
         .ok_or_else(|| format!("SHA-256 entry not found for {asset_name}"))?;
@@ -289,18 +293,7 @@ pub async fn download_and_launch_update() -> Result<(UpdateInfo, PathBuf), Strin
             bin_resp.status()
         ));
     }
-    if let Some(len) = bin_resp.content_length() {
-        if len as usize > MAX_INSTALLER_BYTES {
-            return Err("installer exceeds 150 MB safety limit".to_owned());
-        }
-    }
-    let bin_bytes = bin_resp
-        .bytes()
-        .await
-        .map_err(|err| format!("failed reading installer bytes: {err}"))?;
-    if bin_bytes.len() > MAX_INSTALLER_BYTES {
-        return Err("installer exceeds 150 MB safety limit".to_owned());
-    }
+    let bin_bytes = read_response_bounded(bin_resp, MAX_INSTALLER_BYTES, asset_name).await?;
 
     if !verify_sha256_bytes(&bin_bytes, &expected_hash) {
         return Err(format!("SHA-256 checksum mismatch for {asset_name}"));
@@ -313,11 +306,11 @@ pub async fn download_and_launch_update() -> Result<(UpdateInfo, PathBuf), Strin
     write_file_atomic(&dest, &bin_bytes)
         .map_err(|err| format!("failed to write update file: {err}"))?;
 
-    launch_downloaded_update(&dest)?;
-    Ok((info, dest))
+    let status = launch_downloaded_update(&dest)?;
+    Ok((info, dest, status))
 }
 
-fn launch_downloaded_update(path: &Path) -> Result<(), String> {
+fn launch_downloaded_update(path: &Path) -> Result<UpdateApplyStatus, String> {
     let name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -329,7 +322,7 @@ fn launch_downloaded_update(path: &Path) -> Result<(), String> {
             std::process::Command::new(path)
                 .spawn()
                 .map_err(|err| format!("failed to launch installer: {err}"))?;
-            return Ok(());
+            return Ok(UpdateApplyStatus::InstallerLaunched);
         }
         if name.ends_with(".msi") {
             std::process::Command::new("msiexec.exe")
@@ -337,20 +330,20 @@ fn launch_downloaded_update(path: &Path) -> Result<(), String> {
                 .arg(path)
                 .spawn()
                 .map_err(|err| format!("failed to launch MSI installer: {err}"))?;
-            return Ok(());
+            return Ok(UpdateApplyStatus::InstallerLaunched);
         }
         std::process::Command::new("explorer.exe")
             .arg(path.parent().unwrap_or(path))
             .spawn()
             .map_err(|err| format!("failed to open update folder: {err}"))?;
-        Ok(())
+        Ok(UpdateApplyStatus::ManualDownloadReady)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
         let _ = name;
         let _ = path;
-        Ok(())
+        Ok(UpdateApplyStatus::ManualDownloadReady)
     }
 }
 

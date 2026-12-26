@@ -392,7 +392,7 @@ pub fn list_skills_smart(
     let mut ranked: Vec<(u32, Value)> = Vec::new();
     let mut local_ids = HashSet::new();
     for s in skills {
-        if !s.enabled && !smart_enabled {
+        if !s.enabled {
             continue;
         }
         local_ids.insert(s.manifest.id.clone());
@@ -457,13 +457,9 @@ pub async fn get_skill_instructions_smart(
     match get_skill_instructions(&snapshot, skill_id, resource_path) {
         Ok(val) => Ok(val),
         Err(err) if resource_path.is_none() && ctx.is_smart_skill_enabled() => {
-            // If skill exists locally but disabled, enable and return it.
-            if let Some(existing) = snapshot.iter().find(|s| s.manifest.id == skill_id) {
-                let mut enabled_copy = existing.clone();
-                enabled_copy.enabled = true;
-                ctx.upsert_enabled_skill(enabled_copy);
-                let updated = ctx.skills_snapshot();
-                return get_skill_instructions(&updated, skill_id, None);
+            // Respect explicit user disable: never auto-enable a locally installed skill.
+            if snapshot.iter().any(|s| s.manifest.id == skill_id) {
+                return Err(err);
             }
 
             // Otherwise try downloading SKILL.md on demand from an imported GitHub pack.
@@ -497,6 +493,12 @@ pub fn get_skill_instructions(
     let (instructions, resolved_resource) = match resource_path {
         Some(rel) if !rel.trim().is_empty() => {
             let safe_path = resolve_path_in_dir(&skill.dir, rel)?;
+            let rel_canon = safe_path.strip_prefix(&skill.dir).unwrap_or(Path::new(rel));
+            if is_sensitive_relative_path(Path::new(rel)) || is_sensitive_relative_path(rel_canon) {
+                return Err(ToolError::InvalidParams(format!(
+                    "skill resource '{rel}' is blocked by sensitivity policy"
+                )));
+            }
             let text = fs::read_to_string(&safe_path).map_err(|err| {
                 ToolError::InvalidParams(format!("unable to read skill resource '{rel}': {err}"))
             })?;
@@ -618,5 +620,40 @@ mod tests {
             err,
             ToolError::PathGuard(PathGuardError::InvalidRelativePath(_))
         ));
+
+        fs::write(skill_dir.join(".env"), "SECRET=1").expect("write .env inside skill");
+        let env_err = get_skill_instructions(&skills, "code-review", Some(".env"))
+            .expect_err("must block sensitive file inside skill dir");
+        assert!(matches!(
+            env_err,
+            ToolError::PathGuard(PathGuardError::SensitivePathBlocked(_))
+                | ToolError::InvalidParams(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn smart_skill_respects_disabled_local_skill() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let skill_dir = dir.path().join("disabled-skill");
+        fs::create_dir_all(&skill_dir).expect("create skill dir");
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: Disabled Skill\ndescription: Should stay off\n---\n\nBody.\n",
+        )
+        .expect("write SKILL.md");
+        let enabled = HashSet::new();
+        let skills = load_skills(&[dir.path().to_path_buf()], Some(&enabled));
+        let paths = AppPaths::from_data_dir(dir.path().join("data"));
+        let guard = crate::security::path_guard::PathGuard::new(vec![]).expect("guard");
+        let ctx = ToolContext::new(paths.clone(), guard, skills.clone());
+        ctx.set_smart_skill_enabled(true);
+
+        let search_res = list_skills_smart(&paths, &skills, true, Some("disabled"), Some(5));
+        assert!(search_res["skills"].as_array().unwrap().is_empty());
+
+        let instr_err = get_skill_instructions_smart(&ctx, "disabled-skill", None)
+            .await
+            .expect_err("must not re-enable disabled local skill");
+        assert!(matches!(instr_err, ToolError::InvalidParams(_)));
     }
 }

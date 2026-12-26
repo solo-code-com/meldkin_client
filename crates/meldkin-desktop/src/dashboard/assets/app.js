@@ -652,6 +652,7 @@
 
     currentProjectMemoryMarkdown = view.markdown || '';
     document.getElementById('pm-preview').textContent = currentProjectMemoryMarkdown;
+    document.getElementById('pm-save-btn').disabled = false;
     document.getElementById('pm-copy-btn').disabled = !currentProjectMemoryMarkdown;
   }
 
@@ -661,9 +662,9 @@
     const saveBtn = document.getElementById('pm-save-btn');
     const copyBtn = document.getElementById('pm-copy-btn');
     const seq = ++pmRequestSeq;
+    saveBtn.disabled = true;
+    copyBtn.disabled = true;
     if (!rootId) {
-      saveBtn.disabled = true;
-      copyBtn.disabled = true;
       currentProjectMemoryMarkdown = '';
       document.getElementById('pm-git-badge').className = 'pill';
       document.getElementById('pm-git-badge').textContent = 'No root selected';
@@ -674,7 +675,6 @@
       document.getElementById('pm-preview').textContent = 'Add an authorized root in the Roots tab first.';
       return;
     }
-    saveBtn.disabled = false;
     const view = await api(`/api/project-memory/${encodeURIComponent(rootId)}`);
     if (seq !== pmRequestSeq || document.getElementById('pm-root-select').value !== rootId) {
       return;
@@ -882,7 +882,12 @@
     showToast('Downloading and verifying update...');
     try {
       const res = await api('/api/update/apply', { method: 'POST', body: '{}' });
-      showToast(`Launching installer for ${res.latest_version || 'latest'}...`);
+      if (res.status === 'installer_launched') {
+        showToast(`Launching installer for ${res.latest_version || 'latest'}...`);
+      } else {
+        btn.disabled = false;
+        showToast(`Verified update saved to ${res.launched_path || 'temp folder'} — install manually.`);
+      }
     } catch (err) {
       btn.disabled = false;
       showToast(err.message, true);

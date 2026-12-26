@@ -62,6 +62,15 @@ pub fn build_git_args(
     limit: Option<u32>,
     target: Option<&str>,
 ) -> Result<Vec<String>, ToolError> {
+    build_git_args_with_excludes(mode, limit, target, &[])
+}
+
+fn build_git_args_with_excludes(
+    mode: GitAuditMode,
+    limit: Option<u32>,
+    target: Option<&str>,
+    extra_excludes: &[String],
+) -> Result<Vec<String>, ToolError> {
     let mut args = vec![
         "-c".to_owned(),
         "core.fsmonitor=false".to_owned(),
@@ -116,12 +125,24 @@ pub fn build_git_args(
             for pat in SENSITIVE_DIFF_EXCLUDES {
                 args.push((*pat).to_owned());
             }
+            for rel in extra_excludes {
+                args.push(format!(":(exclude){rel}"));
+            }
         }
     } else if matches!(mode, GitAuditMode::Diff | GitAuditMode::DiffStat) {
         args.push("--".to_owned());
         args.push(".".to_owned());
         for pat in SENSITIVE_DIFF_EXCLUDES {
             args.push((*pat).to_owned());
+        }
+        for rel in extra_excludes {
+            args.push(format!(":(exclude){rel}"));
+        }
+    } else if matches!(mode, GitAuditMode::Status) && !extra_excludes.is_empty() {
+        args.push("--".to_owned());
+        args.push(".".to_owned());
+        for rel in extra_excludes {
+            args.push(format!(":(exclude){rel}"));
         }
     }
 
@@ -138,7 +159,25 @@ pub async fn git_audit(
     allowed_roots: Option<&[String]>,
 ) -> Result<Value, ToolError> {
     let root_entry = guard.resolve_root(root, allowed_roots)?;
-    let args = build_git_args(mode, limit, target)?;
+    if let Some(trimmed) = target.map(str::trim).filter(|s| !s.is_empty()) {
+        let candidate = root_entry.path.join(trimmed);
+        if guard.is_protected_path(&candidate)
+            || Path::new(trimmed).components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            return Err(ToolError::InvalidParams(format!(
+                "git target '{trimmed}' is outside allowed root or protected"
+            )));
+        }
+    }
+    let extra_excludes = guard.protected_relative_paths_under(&root_entry.path);
+    let args = build_git_args_with_excludes(mode, limit, target, &extra_excludes)?;
 
     let mut child = Command::new("git")
         .args(&args)
