@@ -932,11 +932,7 @@
   function detectLang() {
     const saved = localStorage.getItem("meldkin_lang");
     if (saved && DICT[saved]) return saved;
-    const nav = (navigator.language || "en").toLowerCase();
-    if (nav.startsWith("zh-tw") || nav.startsWith("zh-hk") || nav.includes("hant")) return "zh-TW";
-    if (nav.startsWith("zh")) return "zh-CN";
-    const base = nav.split("-")[0];
-    return DICT[base] ? base : "en";
+    return "en";
   }
 
   let currentLang = detectLang();
