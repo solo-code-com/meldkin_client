@@ -85,3 +85,15 @@ jobs:
         with:
           files: artifacts/*
           generate_release_notes: true
+      - name: Prune binary assets from releases older than top 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAGS=$(gh release list --repo "${{ github.repository }}" --limit 30 --json tagName -q '.[].tagName' | tail -n +4)
+          for TAG in $TAGS; do
+            ASSETS=$(gh release view "$TAG" --repo "${{ github.repository }}" --json assets -q '.assets[].name')
+            for ASSET in $ASSETS; do
+              echo "Deleting old asset $ASSET from $TAG (keeping release notes)..."
+              gh release delete-asset "$TAG" "$ASSET" --repo "${{ github.repository }}" --yes || true
+            done
+          done
