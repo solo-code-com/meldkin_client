@@ -322,7 +322,7 @@ textarea { font-family: var(--font-mono); resize: vertical; }
 
 .inline-form {
   display: grid;
-  grid-template-columns: 180px 1fr auto;
+  grid-template-columns: 180px 1fr auto auto;
   gap: 10px;
 }
 

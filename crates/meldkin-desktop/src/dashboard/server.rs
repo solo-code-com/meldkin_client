@@ -88,6 +88,7 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/kill-switch", post(post_kill_switch))
         .route("/config", get(get_config).post(post_config))
         .route("/roots", get(get_roots).post(post_roots))
+        .route("/roots/browse", post(post_browse_root))
         .route("/roots/{id}", delete(delete_root))
         .route("/skills", get(get_skills))
         .route("/skills/toggle", post(post_toggle_skill))
@@ -309,6 +310,126 @@ async fn delete_root(
     Ok(Json(json!({ "roots": dtos })))
 }
 
+async fn post_browse_root() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let selected = tokio::task::spawn_blocking(pick_folder_native)
+        .await
+        .map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("folder picker task failed: {err}") })),
+            )
+        })?
+        .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))))?;
+
+    let Some(path) = selected else {
+        return Ok(Json(json!({ "cancelled": true, "path": "" })));
+    };
+    if !path.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(
+                json!({ "error": format!("selected path is not a directory: {}", path.display()) }),
+            ),
+        ));
+    }
+    Ok(Json(json!({
+        "cancelled": false,
+        "path": path.to_string_lossy().into_owned(),
+    })))
+}
+
+#[cfg(target_os = "windows")]
+fn pick_folder_native() -> Result<Option<PathBuf>, String> {
+    use std::process::Command;
+
+    let script = concat!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; ",
+        "Add-Type -AssemblyName System.Windows.Forms; ",
+        "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; ",
+        "$dlg.Description = 'Select a workspace folder for Meldkin'; ",
+        "$dlg.UseDescriptionForTitle = $true; ",
+        "$dlg.ShowNewFolderButton = $false; ",
+        "if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { ",
+        "Write-Output $dlg.SelectedPath ",
+        "}"
+    );
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-STA", "-Command", script])
+        .output()
+        .map_err(|err| format!("failed to launch Windows folder picker: {err}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("folder picker failed: {}", stderr.trim()));
+    }
+    let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(trimmed)))
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn pick_folder_native() -> Result<Option<PathBuf>, String> {
+    use std::process::Command;
+
+    let out = Command::new("osascript")
+        .args([
+            "-e",
+            "POSIX path of (choose folder with prompt \"Select a workspace folder for Meldkin\")",
+        ])
+        .output()
+        .map_err(|err| format!("failed to launch macOS folder picker: {err}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if stderr.contains("-128") {
+            return Ok(None);
+        }
+        return Err(format!("folder picker failed: {}", stderr.trim()));
+    }
+    let trimmed = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(trimmed)))
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn pick_folder_native() -> Result<Option<PathBuf>, String> {
+    use std::process::Command;
+
+    let out = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            "--title=Select a workspace folder for Meldkin",
+        ])
+        .output();
+    let out = match out {
+        Ok(res) => res,
+        Err(_) => Command::new("kdialog")
+            .args(["--getexistingdirectory", "."])
+            .output()
+            .map_err(|_| {
+                "no native folder picker found (install zenity or kdialog, or paste the path)"
+                    .to_owned()
+            })?,
+    };
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let trimmed = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(PathBuf::from(trimmed)))
+    }
+}
+
 #[derive(Serialize)]
 struct SkillDto {
     id: String,
@@ -337,6 +458,7 @@ async fn get_skills(State(state): State<DashboardState>) -> Json<Value> {
 
 #[derive(Deserialize)]
 struct ToggleSkillBody {
+    #[serde(alias = "id")]
     skill_id: String,
     enabled: bool,
 }
@@ -941,5 +1063,35 @@ mod tests {
         )
         .expect("utf8");
         assert!(!js.contains("innerHTML"));
+    }
+
+    #[tokio::test]
+    async fn roots_browse_enforces_host_and_token_guards() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let app = build_router(state.clone());
+
+        let no_token = Request::builder()
+            .method(Method::POST)
+            .uri("/api/roots/browse")
+            .header(HOST, "127.0.0.1:18099")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(no_token).await.expect("resp").status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let bad_host = Request::builder()
+            .method(Method::POST)
+            .uri("/api/roots/browse")
+            .header(HOST, "evil.example.com:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.oneshot(bad_host).await.expect("resp").status(),
+            StatusCode::FORBIDDEN
+        );
     }
 }

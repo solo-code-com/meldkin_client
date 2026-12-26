@@ -229,7 +229,7 @@
         try {
           await api('/api/skills/toggle', {
             method: 'POST',
-            body: JSON.stringify({ id: s.id, enabled: chk.checked }),
+            body: JSON.stringify({ skill_id: s.id, enabled: chk.checked }),
           });
           await Promise.all([loadSkills(), loadStatus(), loadModules()]);
           showToast(`${chk.checked ? 'Enabled' : 'Disabled'} '${s.id}'`);
@@ -472,6 +472,29 @@
       showToast('Skill catalog directories updated');
     } catch (err) {
       showToast(err.message, true);
+    }
+  });
+
+  document.getElementById('root-browse-btn').addEventListener('click', async () => {
+    const btn = document.getElementById('root-browse-btn');
+    btn.disabled = true;
+    btn.textContent = 'Opening...';
+    try {
+      const res = await api('/api/roots/browse', { method: 'POST', body: '{}' });
+      if (!res.cancelled && res.path) {
+        document.getElementById('root-path').value = res.path;
+        const idInput = document.getElementById('root-id');
+        if (!idInput.value.trim()) {
+          const base = res.path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'workspace';
+          const slug = base.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+          idInput.value = slug || 'workspace';
+        }
+      }
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Browse...';
     }
   });
 
