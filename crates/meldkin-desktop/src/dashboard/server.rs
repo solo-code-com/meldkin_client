@@ -22,6 +22,7 @@ use tokio::sync::watch;
 
 use crate::config::{ConfigError, ConfigUpdate, StateStore, DEFAULT_MCP_ENDPOINT};
 use crate::relay_client::{KillSwitch, RelayConnectionState};
+use crate::updater;
 
 /// Default local dashboard port (`127.0.0.1:18099`).
 pub const DEFAULT_DASHBOARD_PORT: u16 = 18099;
@@ -69,6 +70,7 @@ pub struct DashboardState {
     pub port: u16,
     pub token: String,
     pub pending_pair: Arc<std::sync::Mutex<Option<PendingPair>>>,
+    pub shutdown_tx: Option<watch::Sender<bool>>,
 }
 
 impl DashboardState {
@@ -85,7 +87,14 @@ impl DashboardState {
             port,
             token: generate_dashboard_token(),
             pending_pair: Arc::new(std::sync::Mutex::new(None)),
+            shutdown_tx: None,
         }
+    }
+
+    /// Attaches a shutdown channel so update installation can exit the app cleanly.
+    pub fn with_shutdown_tx(mut self, shutdown_tx: watch::Sender<bool>) -> Self {
+        self.shutdown_tx = Some(shutdown_tx);
+        self
     }
 }
 
@@ -96,6 +105,8 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/kill-switch", post(post_kill_switch))
         .route("/config", get(get_config).post(post_config))
         .route("/pair/start", post(post_pair_start))
+        .route("/update/status", get(get_update_status))
+        .route("/update/apply", post(post_update_apply))
         .route("/roots", get(get_roots).post(post_roots))
         .route("/roots/browse", post(post_browse_root))
         .route("/roots/{id}", delete(delete_root))
@@ -432,6 +443,37 @@ async fn post_pair_callback(
             .into_response();
     }
     Redirect::to("/?paired=1").into_response()
+}
+
+async fn get_update_status() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let info = updater::check_for_update()
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))))?;
+    Ok(Json(json!(info)))
+}
+
+async fn post_update_apply(
+    State(state): State<DashboardState>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let (info, path) = updater::download_and_launch_update()
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, Json(json!({ "error": err }))))?;
+
+    if let Some(tx) = state.shutdown_tx.clone() {
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            let _ = tx.send(true);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            std::process::exit(0);
+        });
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "latest_version": info.latest_version,
+        "asset_name": info.asset_name,
+        "launched_path": path.to_string_lossy().into_owned(),
+    })))
 }
 
 fn relay_http_base(relay_ws_url: &str) -> String {
@@ -1513,6 +1555,35 @@ mod tests {
         assert_eq!(
             state.store.config_snapshot().device_token,
             "paired-secret-token-xyz"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_routes_enforce_host_and_token_guards() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let app = build_router(state.clone());
+
+        let no_token = Request::builder()
+            .uri("/api/update/status")
+            .header(HOST, "127.0.0.1:18099")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(no_token).await.expect("resp").status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let bad_host = Request::builder()
+            .method(Method::POST)
+            .uri("/api/update/apply")
+            .header(HOST, "evil.example:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.oneshot(bad_host).await.expect("resp").status(),
+            StatusCode::FORBIDDEN
         );
     }
 }

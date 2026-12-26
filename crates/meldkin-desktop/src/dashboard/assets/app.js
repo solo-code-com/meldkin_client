@@ -760,6 +760,44 @@
   document.getElementById('pair-account-btn').addEventListener('click', startAccountPairing);
   document.getElementById('pair-account-settings-btn').addEventListener('click', startAccountPairing);
 
+  async function checkForUpdates(manual) {
+    try {
+      const info = await api('/api/update/status');
+      const banner = document.getElementById('update-banner');
+      const text = document.getElementById('update-banner-text');
+      if (info && info.update_available) {
+        text.textContent = `Update available: ${info.latest_version} (current: v${info.current_version})`;
+        banner.classList.remove('hidden');
+      } else {
+        banner.classList.add('hidden');
+        if (manual && info) {
+          showToast(`You are on the latest version (v${info.current_version})`);
+        }
+      }
+    } catch (err) {
+      if (manual) {
+        showToast(err.message, true);
+      }
+    }
+  }
+
+  document.getElementById('check-update-btn').addEventListener('click', () => {
+    checkForUpdates(true);
+  });
+
+  document.getElementById('update-now-btn').addEventListener('click', async () => {
+    const btn = document.getElementById('update-now-btn');
+    btn.disabled = true;
+    showToast('Downloading and verifying update...');
+    try {
+      const res = await api('/api/update/apply', { method: 'POST', body: '{}' });
+      showToast(`Launching installer for ${res.latest_version || 'latest'}...`);
+    } catch (err) {
+      btn.disabled = false;
+      showToast(err.message, true);
+    }
+  });
+
   document.getElementById('pm-copy-btn').addEventListener('click', async () => {
     if (!currentProjectMemoryMarkdown) return;
     try {
@@ -783,6 +821,7 @@
       showToast('Meldkin account paired and connecting...');
       window.history.replaceState({}, '', '/');
     }
+    checkForUpdates(false).catch(() => {});
     setInterval(() => {
       loadStatus().catch(() => {});
     }, 3000);

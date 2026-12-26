@@ -58,7 +58,7 @@ jobs:
           else
             tar -czf "artifacts/${PKG}.tar.gz" -C dist "${PKG}"
           fi
-          find "target/${{ matrix.target }}/release/bundle" -type f \( -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o -name "*.AppImage" \) -exec cp {} artifacts/ \; || true
+          find "target/${{ matrix.target }}/release/bundle" -type f \( -name "*.msi" -o -name "*.exe" -o -name "*.deb" -o \( -name "*.AppImage" ! -name "linuxdeploy*" \) \) -exec cp {} artifacts/ \; || true
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}

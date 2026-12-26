@@ -46,7 +46,8 @@ fn main() {
 
     let port = resolve_dashboard_port();
     let dashboard_state =
-        DashboardState::new(Arc::clone(&store), kill_switch.clone(), state_rx, port);
+        DashboardState::new(Arc::clone(&store), kill_switch.clone(), state_rx, port)
+            .with_shutdown_tx(shutdown_tx.clone());
 
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let listener = match tauri::async_runtime::block_on(TcpListener::bind(addr)) {

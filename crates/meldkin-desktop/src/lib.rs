@@ -9,3 +9,4 @@ pub mod security;
 pub mod tools;
 #[cfg(target_os = "windows")]
 pub mod tray;
+pub mod updater;

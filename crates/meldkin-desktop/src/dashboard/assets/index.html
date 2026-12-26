@@ -45,6 +45,12 @@
     <main class="main">
       <div class="main-inner">
         <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+        <div id="update-banner" class="card notice hidden" role="status" style="margin-bottom:14px">
+          <div class="row" style="display:flex;justify-content:space-between;align-items:center;gap:12px">
+            <span id="update-banner-text"></span>
+            <button id="update-now-btn" class="btn primary" type="button" data-i18n="update_now">Update Now</button>
+          </div>
+        </div>
 
         <!-- TAB 1: OVERVIEW -->
         <section id="tab-overview" class="panel active">
@@ -346,6 +352,7 @@
               <div class="actions">
                 <button type="submit" class="btn primary" data-i18n="save_cfg">Save Configuration</button>
                 <button type="button" id="pair-account-settings-btn" class="btn secondary" data-i18n="pair_account">Connect Meldkin Account</button>
+                <button type="button" id="check-update-btn" class="btn secondary" data-i18n="check_updates">Check for Updates</button>
                 <button type="button" id="clear-token-btn" class="btn secondary" data-i18n="clear_tok">Clear Token</button>
               </div>
             </form>

@@ -205,6 +205,11 @@ impl ToolDispatcher {
                     "serverInfo": {
                         "name": "meldkin-desktop",
                         "version": env!("CARGO_PKG_VERSION"),
+                        "icons": [{
+                            "src": "https://mcp.meldkin.com/icon.png",
+                            "mimeType": "image/png",
+                            "sizes": ["256x256"]
+                        }],
                     }
                 }),
             ),

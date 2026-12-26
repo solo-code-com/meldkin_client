@@ -15,6 +15,7 @@ grep-searcher.workspace = true
 ignore.workspace = true
 rand.workspace = true
 regex.workspace = true
+reqwest.workspace = true
 rust-embed.workspace = true
 rustls.workspace = true
 serde.workspace = true

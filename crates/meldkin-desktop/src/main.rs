@@ -42,7 +42,8 @@ async fn main() {
 
     let port = resolve_dashboard_port();
     let dashboard_state =
-        DashboardState::new(Arc::clone(&store), kill_switch.clone(), state_rx, port);
+        DashboardState::new(Arc::clone(&store), kill_switch.clone(), state_rx, port)
+            .with_shutdown_tx(shutdown_tx.clone());
 
     println!("Meldkin Desktop Dashboard: http://127.0.0.1:{port}");
     tracing::info!(
