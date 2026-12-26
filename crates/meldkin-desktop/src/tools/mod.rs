@@ -80,6 +80,7 @@ pub struct ToolContext {
     pub paths: AppPaths,
     guard: RwLock<Arc<PathGuard>>,
     skills: RwLock<Arc<Vec<LoadedSkill>>>,
+    smart_skill_enabled: AtomicBool,
     audit_lock: Mutex<()>,
 }
 
@@ -89,8 +90,25 @@ impl ToolContext {
             paths,
             guard: RwLock::new(Arc::new(guard)),
             skills: RwLock::new(Arc::new(skills)),
+            smart_skill_enabled: AtomicBool::new(true),
             audit_lock: Mutex::new(()),
         }
+    }
+
+    pub fn is_smart_skill_enabled(&self) -> bool {
+        self.smart_skill_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_smart_skill_enabled(&self, enabled: bool) {
+        self.smart_skill_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    pub fn upsert_enabled_skill(&self, skill: LoadedSkill) {
+        let mut guard = self.skills.write().unwrap_or_else(|err| err.into_inner());
+        let mut next = (**guard).clone();
+        next.retain(|s| s.manifest.id != skill.manifest.id);
+        next.push(skill);
+        *guard = Arc::new(next);
     }
 
     /// Returns a cheap `Arc` snapshot of the current [`PathGuard`].
@@ -571,8 +589,28 @@ impl ToolDispatcher {
                 .await
             }
             TOOL_LIST_SKILLS => {
+                #[derive(Deserialize, Default)]
+                struct Args {
+                    query: Option<String>,
+                    limit: Option<usize>,
+                }
+                let args: Args = if arguments.is_null() {
+                    Args::default()
+                } else {
+                    parse_args(arguments)?
+                };
                 let skills = ctx.skills_snapshot();
-                spawn_tool(move || Ok(skill_tools::list_skills(&skills))).await
+                let smart = ctx.is_smart_skill_enabled();
+                spawn_tool(move || {
+                    Ok(skill_tools::list_skills_smart(
+                        &ctx.paths,
+                        &skills,
+                        smart,
+                        args.query.as_deref(),
+                        args.limit,
+                    ))
+                })
+                .await
             }
             TOOL_GET_SKILL_INSTRUCTIONS => {
                 #[derive(Deserialize)]
@@ -581,14 +619,11 @@ impl ToolDispatcher {
                     resource_path: Option<String>,
                 }
                 let args: Args = parse_args(arguments)?;
-                let skills = ctx.skills_snapshot();
-                spawn_tool(move || {
-                    skill_tools::get_skill_instructions(
-                        &skills,
-                        &args.skill_id,
-                        args.resource_path.as_deref(),
-                    )
-                })
+                skill_tools::get_skill_instructions_smart(
+                    &ctx,
+                    &args.skill_id,
+                    args.resource_path.as_deref(),
+                )
                 .await
             }
             unknown => Err(ToolError::InvalidParams(format!(

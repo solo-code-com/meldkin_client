@@ -80,9 +80,17 @@ impl AppPaths {
         self.data_dir.join("project_memory")
     }
 
-    /// Ensures `data_dir` and `inbox_dir` exist on disk.
+    pub fn skill_packs_dir(&self) -> PathBuf {
+        self.data_dir.join("skills-packs")
+    }
+
+    pub fn skill_packs_manifest_path(&self) -> PathBuf {
+        self.data_dir.join("skill_packs.json")
+    }
+
+    /// Ensures `data_dir`, `inbox_dir`, and `skills-packs` exist on disk.
     pub fn ensure_dirs(&self) -> Result<(), PathError> {
-        for dir in [&self.data_dir, &self.inbox_dir()] {
+        for dir in [&self.data_dir, &self.inbox_dir(), &self.skill_packs_dir()] {
             std::fs::create_dir_all(dir).map_err(|source| PathError::CreateDir {
                 path: dir.clone(),
                 source,

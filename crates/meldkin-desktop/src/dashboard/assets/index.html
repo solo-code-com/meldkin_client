@@ -163,6 +163,25 @@
           </header>
 
           <div class="card">
+            <div class="card-head">
+              <div>
+                <h2 data-i18n="smart_skill_title">Smart Skill &amp; GitHub Packs</h2>
+                <p class="muted" data-i18n="smart_skill_sub">Allow AI to search imported GitHub packs via <code>list_skills</code> and download needed skills on demand.</p>
+              </div>
+              <label class="switch">
+                <input id="smart-skill-toggle" type="checkbox" checked>
+                <span class="slider"></span>
+              </label>
+            </div>
+            <form id="skill-pack-form" class="inline-form" style="margin-top:12px">
+              <input id="skill-pack-url" type="url" placeholder="https://github.com/sickn33/agentic-awesome-skills" required>
+              <button type="button" id="preset-aas-btn" class="btn secondary" data-i18n="preset_aas">Agentic Awesome Skills</button>
+              <button type="submit" id="import-pack-btn" class="btn primary" data-i18n="import_pack">Import Pack</button>
+            </form>
+            <div id="skill-packs-list" class="roots-list" style="margin-top:12px"></div>
+          </div>
+
+          <div class="card">
             <div class="filter-bar">
               <input id="skills-search" type="search" data-i18n-placeholder="search_skills_ph" placeholder="Search skills by name, id, or description...">
               <select id="skills-category">

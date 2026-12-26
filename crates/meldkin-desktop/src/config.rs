@@ -49,6 +49,12 @@ pub struct DesktopConfig {
     pub device_token: String,
     #[serde(default)]
     pub skill_catalog_dirs: Vec<PathBuf>,
+    #[serde(default = "default_smart_skill_enabled")]
+    pub smart_skill_enabled: bool,
+}
+
+fn default_smart_skill_enabled() -> bool {
+    true
 }
 
 impl Default for DesktopConfig {
@@ -59,6 +65,7 @@ impl Default for DesktopConfig {
             device_name: default_device_name(),
             device_token: String::new(),
             skill_catalog_dirs: discover_skill_catalog_dirs(None),
+            smart_skill_enabled: true,
         }
     }
 }
@@ -117,6 +124,7 @@ pub struct DesktopConfigView {
     pub has_device_token: bool,
     pub token_hint: Option<String>,
     pub skill_catalog_dirs: Vec<PathBuf>,
+    pub smart_skill_enabled: bool,
     pub endpoint_url: String,
 }
 
@@ -148,6 +156,7 @@ impl DesktopConfig {
             has_device_token,
             token_hint,
             skill_catalog_dirs: self.skill_catalog_dirs.clone(),
+            smart_skill_enabled: self.smart_skill_enabled,
             endpoint_url: DEFAULT_MCP_ENDPOINT.to_owned(),
         }
     }
@@ -162,6 +171,7 @@ pub struct ConfigUpdate {
     #[serde(default)]
     pub clear_token: bool,
     pub skill_catalog_dirs: Option<Vec<PathBuf>>,
+    pub smart_skill_enabled: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -205,6 +215,8 @@ fn protected_paths_for(paths: &AppPaths) -> Vec<PathBuf> {
         paths.skills_state_path(),
         paths.inbox_state_path(),
         paths.audit_log_path(),
+        paths.skill_packs_dir(),
+        paths.skill_packs_manifest_path(),
     ]
 }
 
@@ -258,9 +270,11 @@ impl StateStore {
         } else {
             None
         };
-        let loaded_skills = load_skills(&config.skill_catalog_dirs, overrides);
+        let eff_dirs = effective_skill_dirs(&paths, &config.skill_catalog_dirs);
+        let loaded_skills = load_skills(&eff_dirs, overrides);
 
         let tool_ctx = Arc::new(ToolContext::new(paths.clone(), guard, loaded_skills));
+        tool_ctx.set_smart_skill_enabled(config.smart_skill_enabled);
         let (config_tx, _) = watch::channel(0_u64);
         let (status_tx, _) = watch::channel(0_u64);
 
@@ -342,6 +356,11 @@ impl StateStore {
         if let Some(dirs) = update.skill_catalog_dirs {
             next.skill_catalog_dirs = dirs;
             catalog_changed = true;
+        }
+
+        if let Some(smart) = update.smart_skill_enabled {
+            next.smart_skill_enabled = smart;
+            self.tool_ctx.set_smart_skill_enabled(smart);
         }
 
         save_json_atomic(&self.paths.config_path(), &next)?;
@@ -480,12 +499,19 @@ impl StateStore {
 
         save_json_atomic(&self.paths.skills_state_path(), &new_state)?;
 
-        let dirs = self.config_snapshot().skill_catalog_dirs;
+        let dirs = effective_skill_dirs(&self.paths, &self.config_snapshot().skill_catalog_dirs);
         let reloaded = load_skills(&dirs, Some(&new_state.enabled_skill_ids));
         self.tool_ctx.reload_skills(reloaded.clone());
         self.bump_status();
 
         Ok(reloaded)
+    }
+
+    /// Reloads skills from disk (including `skills-packs/`) and notifies status listeners.
+    pub fn refresh_skills_from_disk(&self) {
+        let dirs = self.config_snapshot().skill_catalog_dirs;
+        self.reload_skills_from_state(&dirs);
+        self.bump_status();
     }
 
     fn reload_skills_from_state(&self, dirs: &[PathBuf]) {
@@ -495,7 +521,8 @@ impl StateStore {
         } else {
             None
         };
-        let reloaded = load_skills(dirs, overrides);
+        let eff_dirs = effective_skill_dirs(&self.paths, dirs);
+        let reloaded = load_skills(&eff_dirs, overrides);
         self.tool_ctx.reload_skills(reloaded);
     }
 
@@ -503,6 +530,15 @@ impl StateStore {
         let next = self.status_tx.borrow().wrapping_add(1);
         let _ = self.status_tx.send(next);
     }
+}
+
+fn effective_skill_dirs(paths: &AppPaths, dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = dirs.to_vec();
+    let packs = paths.skill_packs_dir();
+    if !out.contains(&packs) {
+        out.push(packs);
+    }
+    out
 }
 
 fn read_json_or_default<T>(path: &Path) -> Result<T, ConfigError>

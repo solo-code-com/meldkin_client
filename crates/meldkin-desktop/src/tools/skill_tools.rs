@@ -8,8 +8,12 @@ use std::path::{Path, PathBuf};
 use meldkin_protocol::skill::{SkillInstructionsResponse, SkillManifest, SkillSummary, SkillTier};
 use serde_json::{json, Value};
 
+use crate::paths::AppPaths;
 use crate::security::path_guard::{is_sensitive_relative_path, resolve_path_in_dir};
-use crate::tools::ToolError;
+use crate::skill_packs::{
+    fetch_skill_from_packs, score_fields, search_pack_skills, tokenize_query,
+};
+use crate::tools::{ToolContext, ToolError};
 
 const MAX_SCAN_DEPTH: usize = 3;
 
@@ -365,6 +369,117 @@ pub fn list_skills(skills: &[LoadedSkill]) -> Value {
         .map(|s| SkillSummary::from(&s.manifest))
         .collect();
     json!({ "skills": summaries })
+}
+
+/// Lists enabled skills, or searches local + imported skill packs when `query` is provided.
+pub fn list_skills_smart(
+    paths: &AppPaths,
+    skills: &[LoadedSkill],
+    smart_enabled: bool,
+    query: Option<&str>,
+    limit: Option<usize>,
+) -> Value {
+    let q = query.map(str::trim).unwrap_or("");
+    if q.is_empty() {
+        return list_skills(skills);
+    }
+    let cap = limit.unwrap_or(8).clamp(1, 25);
+    let tokens = tokenize_query(q);
+    if tokens.is_empty() {
+        return list_skills(skills);
+    }
+
+    let mut ranked: Vec<(u32, Value)> = Vec::new();
+    let mut local_ids = HashSet::new();
+    for s in skills {
+        if !s.enabled && !smart_enabled {
+            continue;
+        }
+        local_ids.insert(s.manifest.id.clone());
+        let score = score_fields(
+            &tokens,
+            &s.manifest.id,
+            &s.manifest.name,
+            s.manifest.category.as_deref().unwrap_or(""),
+            &s.manifest.tags,
+            &s.manifest.description,
+        );
+        if score > 0 {
+            ranked.push((
+                score,
+                json!({
+                    "id": s.manifest.id,
+                    "name": s.manifest.name,
+                    "description": s.manifest.description,
+                    "category": s.manifest.category,
+                    "installed": true,
+                    "enabled": s.enabled,
+                    "score": score,
+                }),
+            ));
+        }
+    }
+
+    if smart_enabled {
+        for (pack_skill, score) in search_pack_skills(paths, q, cap, &local_ids) {
+            ranked.push((
+                score,
+                json!({
+                    "id": pack_skill.id,
+                    "name": pack_skill.name,
+                    "description": pack_skill.description,
+                    "category": pack_skill.category,
+                    "installed": false,
+                    "pack": format!("{}/{}", pack_skill.owner, pack_skill.repo),
+                    "score": score,
+                }),
+            ));
+        }
+    }
+
+    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
+    ranked.truncate(cap);
+    let items: Vec<Value> = ranked.into_iter().map(|(_, v)| v).collect();
+    json!({
+        "smart_skill": smart_enabled,
+        "query": q,
+        "skills": items,
+    })
+}
+
+/// Fetches skill instructions locally, or auto-downloads from an imported pack in Smart Skill mode.
+pub async fn get_skill_instructions_smart(
+    ctx: &ToolContext,
+    skill_id: &str,
+    resource_path: Option<&str>,
+) -> Result<Value, ToolError> {
+    let snapshot = ctx.skills_snapshot();
+    match get_skill_instructions(&snapshot, skill_id, resource_path) {
+        Ok(val) => Ok(val),
+        Err(err) if resource_path.is_none() && ctx.is_smart_skill_enabled() => {
+            // If skill exists locally but disabled, enable and return it.
+            if let Some(existing) = snapshot.iter().find(|s| s.manifest.id == skill_id) {
+                let mut enabled_copy = existing.clone();
+                enabled_copy.enabled = true;
+                ctx.upsert_enabled_skill(enabled_copy);
+                let updated = ctx.skills_snapshot();
+                return get_skill_instructions(&updated, skill_id, None);
+            }
+
+            // Otherwise try downloading SKILL.md on demand from an imported GitHub pack.
+            let (_meta, skill_dir) = fetch_skill_from_packs(&ctx.paths, skill_id)
+                .await
+                .map_err(|_| err)?;
+            let mut loaded = load_single_skill(&skill_dir, None).ok_or_else(|| {
+                ToolError::InvalidParams(format!("invalid downloaded skill '{skill_id}'"))
+            })?;
+            loaded.enabled = true;
+            ctx.upsert_enabled_skill(loaded);
+            let updated = ctx.skills_snapshot();
+            get_skill_instructions(&updated, skill_id, None)
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub fn get_skill_instructions(

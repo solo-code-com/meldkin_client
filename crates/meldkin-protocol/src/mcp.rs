@@ -226,11 +226,22 @@ pub fn all_tools() -> Vec<ToolDefinition> {
         },
         ToolDefinition {
             name: TOOL_LIST_SKILLS.to_owned(),
-            description: "List skills currently enabled on the connected desktop device."
+            description: "List enabled local skills, or pass 'query' in Smart Skill mode to search local and imported GitHub skill packs and auto-install the best match via get_skill_instructions."
                 .to_owned(),
             input_schema: json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional task keywords to search matching skills in Smart Skill mode."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 25,
+                        "description": "Max skills to return when searching with query (default 8)."
+                    }
+                },
                 "additionalProperties": false
             }),
         },

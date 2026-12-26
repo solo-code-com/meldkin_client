@@ -22,6 +22,7 @@ use tokio::sync::watch;
 
 use crate::config::{ConfigError, ConfigUpdate, StateStore, DEFAULT_MCP_ENDPOINT};
 use crate::relay_client::{KillSwitch, RelayConnectionState};
+use crate::skill_packs;
 use crate::updater;
 
 /// Default local dashboard port (`127.0.0.1:18099`).
@@ -112,6 +113,12 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/roots/{id}", delete(delete_root))
         .route("/skills", get(get_skills))
         .route("/skills/toggle", post(post_toggle_skill))
+        .route("/skills/smart", post(post_toggle_smart_skill))
+        .route(
+            "/skills/packs",
+            get(get_skill_packs).post(post_import_skill_pack),
+        )
+        .route("/skills/packs/{id}", delete(delete_skill_pack))
         .route("/modules", get(get_modules))
         .route(
             "/project-memory/{root_id}",
@@ -474,6 +481,78 @@ async fn post_update_apply(
         "asset_name": info.asset_name,
         "launched_path": path.to_string_lossy().into_owned(),
     })))
+}
+
+#[derive(Debug, Deserialize)]
+struct SmartSkillReq {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportPackReq {
+    repo_url: String,
+}
+
+async fn get_skill_packs(State(state): State<DashboardState>) -> Json<Value> {
+    let cfg = state.store.config_snapshot();
+    let packs = skill_packs::list_packs(state.store.paths());
+    let indexed_total = skill_packs::total_indexed_skills(state.store.paths());
+    Json(json!({
+        "smart_skill_enabled": cfg.smart_skill_enabled,
+        "packs": packs,
+        "indexed_total": indexed_total,
+    }))
+}
+
+async fn post_toggle_smart_skill(
+    State(state): State<DashboardState>,
+    Json(req): Json<SmartSkillReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let view = state
+        .store
+        .update_config(ConfigUpdate {
+            smart_skill_enabled: Some(req.enabled),
+            ..Default::default()
+        })
+        .map_err(config_err_to_http)?;
+    Ok(Json(
+        json!({ "smart_skill_enabled": view.smart_skill_enabled }),
+    ))
+}
+
+async fn post_import_skill_pack(
+    State(state): State<DashboardState>,
+    Json(req): Json<ImportPackReq>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let existing_local_ids: std::collections::HashSet<String> = state
+        .store
+        .tool_context()
+        .skills_snapshot()
+        .iter()
+        .map(|s| s.manifest.id.clone())
+        .collect();
+    let entry =
+        skill_packs::import_github_pack(state.store.paths(), &req.repo_url, &existing_local_ids)
+            .await
+            .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))))?;
+    state.store.refresh_skills_from_disk();
+    Ok(Json(json!({ "pack": entry })))
+}
+
+async fn delete_skill_pack(
+    State(state): State<DashboardState>,
+    AxumPath(id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let removed = skill_packs::remove_pack(state.store.paths(), &id)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, Json(json!({ "error": msg }))))?;
+    if !removed {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": "skill pack not found" })),
+        ));
+    }
+    state.store.refresh_skills_from_disk();
+    Ok(Json(json!({ "removed": true })))
 }
 
 fn relay_http_base(relay_ws_url: &str) -> String {
@@ -1585,5 +1664,43 @@ mod tests {
             app.oneshot(bad_host).await.expect("resp").status(),
             StatusCode::FORBIDDEN
         );
+    }
+
+    #[tokio::test]
+    async fn skill_pack_and_smart_routes_enforce_guards_and_toggle() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let app = build_router(state.clone());
+
+        let no_token = Request::builder()
+            .uri("/api/skills/packs")
+            .header(HOST, "127.0.0.1:18099")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(no_token).await.expect("resp").status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let toggle_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/skills/smart")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"enabled":false}"#))
+            .expect("req2");
+        let toggle_resp = app.clone().oneshot(toggle_req).await.expect("resp2");
+        assert_eq!(toggle_resp.status(), StatusCode::OK);
+        assert!(!state.store.config_snapshot().smart_skill_enabled);
+
+        let packs_req = Request::builder()
+            .uri("/api/skills/packs")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req3");
+        let packs_resp = app.oneshot(packs_req).await.expect("resp3");
+        assert_eq!(packs_resp.status(), StatusCode::OK);
     }
 }

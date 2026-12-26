@@ -50,7 +50,6 @@ jobs:
           PKG="meldkin-desktop-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${PKG}/"
-          cp -r skills-catalog "dist/${PKG}/skills-catalog"
           cp LICENSE README.md "dist/${PKG}/"
           mkdir -p artifacts
           if [ "${{ matrix.archive_ext }}" = "zip" ]; then
