@@ -167,7 +167,7 @@
       del.onclick = async () => {
         try {
           await api(`/api/roots/${encodeURIComponent(r.id)}`, { method: 'DELETE' });
-          await Promise.all([loadRoots(), loadStatus()]);
+          await Promise.all([loadRoots(), loadStatus(), syncProjectMemoryRoots()]);
           showToast(`Removed root '${r.id}'`);
         } catch (err) {
           showToast(err.message, true);
@@ -302,6 +302,22 @@
         meta.className = 'muted';
         meta.textContent = `Enabled skills: ${m.skills_enabled}`;
         card.appendChild(meta);
+      }
+
+      if (m.id === 'project-memory') {
+        const actions = document.createElement('div');
+        actions.className = 'actions';
+        actions.style.marginTop = '10px';
+        const openBtn = document.createElement('button');
+        openBtn.type = 'button';
+        openBtn.className = 'btn secondary';
+        openBtn.textContent = 'Open Project Memory';
+        openBtn.onclick = async () => {
+          activateTab('project-memory');
+          await syncProjectMemoryRoots();
+        };
+        actions.appendChild(openBtn);
+        card.appendChild(actions);
       }
 
       if (m.status === 'active') {
@@ -510,7 +526,7 @@
       });
       document.getElementById('root-id').value = '';
       document.getElementById('root-path').value = '';
-      await Promise.all([loadRoots(), loadStatus()]);
+      await Promise.all([loadRoots(), loadStatus(), syncProjectMemoryRoots()]);
       showToast('Root added');
     } catch (err) {
       showToast(err.message, true);
@@ -574,10 +590,178 @@
     }
   });
 
+  let currentProjectMemoryMarkdown = '';
+  let pmRequestSeq = 0;
+
+  function renderProjectMemoryView(view) {
+    const gitBadge = document.getElementById('pm-git-badge');
+    const updatedEl = document.getElementById('pm-updated-meta');
+    const staleBanner = document.getElementById('pm-stale-banner');
+    const corruptBanner = document.getElementById('pm-corrupt-banner');
+    const truncBanner = document.getElementById('pm-truncated-banner');
+
+    const git = view.current_git || {};
+    if (git.status === 'git') {
+      const b = git.branch || 'detached';
+      const c = git.commit || 'unborn';
+      gitBadge.className = view.stale ? 'pill warn' : 'pill ok';
+      gitBadge.textContent = `${b} @ ${c}`;
+    } else if (git.status === 'non_git') {
+      gitBadge.className = 'pill';
+      gitBadge.textContent = 'Not a Git repository';
+    } else {
+      gitBadge.className = 'pill warn';
+      gitBadge.textContent = 'Git state unavailable';
+    }
+
+    const rec = view.record || {};
+    updatedEl.textContent = rec.updated_at_ms
+      ? `Last saved: ${new Date(rec.updated_at_ms).toLocaleString()}`
+      : 'Not saved yet';
+
+    document.getElementById('pm-current-work').value = rec.current_work || '';
+    document.getElementById('pm-next-step').value = rec.next_step || '';
+    document.getElementById('pm-decisions').value = rec.decisions_constraints || '';
+    document.getElementById('pm-verification').value = rec.verification || '';
+
+    if (view.stale) {
+      staleBanner.textContent = `Warning: Workspace Git state changed since this memory was saved (${view.stale_reason || 'branch or commit differs'}). Review and save again to update.`;
+      staleBanner.classList.remove('hidden');
+    } else {
+      staleBanner.classList.add('hidden');
+    }
+
+    if (view.corrupt_recovered) {
+      corruptBanner.textContent = 'Previous saved Project Memory file was unreadable or mismatched and was reset to a clean state.';
+      corruptBanner.classList.remove('hidden');
+    } else {
+      corruptBanner.classList.add('hidden');
+    }
+
+    if (view.truncated) {
+      truncBanner.textContent = 'Output was truncated to stay within the 4096-byte handoff budget.';
+      truncBanner.classList.remove('hidden');
+    } else {
+      truncBanner.classList.add('hidden');
+    }
+
+    currentProjectMemoryMarkdown = view.markdown || '';
+    document.getElementById('pm-preview').textContent = currentProjectMemoryMarkdown;
+    document.getElementById('pm-copy-btn').disabled = !currentProjectMemoryMarkdown;
+  }
+
+  async function loadProjectMemoryForSelectedRoot() {
+    const select = document.getElementById('pm-root-select');
+    const rootId = select.value;
+    const saveBtn = document.getElementById('pm-save-btn');
+    const copyBtn = document.getElementById('pm-copy-btn');
+    const seq = ++pmRequestSeq;
+    if (!rootId) {
+      saveBtn.disabled = true;
+      copyBtn.disabled = true;
+      currentProjectMemoryMarkdown = '';
+      document.getElementById('pm-git-badge').className = 'pill';
+      document.getElementById('pm-git-badge').textContent = 'No root selected';
+      document.getElementById('pm-updated-meta').textContent = '';
+      document.getElementById('pm-stale-banner').classList.add('hidden');
+      document.getElementById('pm-corrupt-banner').classList.add('hidden');
+      document.getElementById('pm-truncated-banner').classList.add('hidden');
+      document.getElementById('pm-preview').textContent = 'Add an authorized root in the Roots tab first.';
+      return;
+    }
+    saveBtn.disabled = false;
+    const view = await api(`/api/project-memory/${encodeURIComponent(rootId)}`);
+    if (seq !== pmRequestSeq || document.getElementById('pm-root-select').value !== rootId) {
+      return;
+    }
+    renderProjectMemoryView(view);
+  }
+
+  async function syncProjectMemoryRoots() {
+    const data = await api('/api/roots');
+    const roots = data.roots || [];
+    const select = document.getElementById('pm-root-select');
+    const prev = select.value;
+    select.replaceChildren();
+    if (roots.length === 0) {
+      const opt = document.createElement('option');
+      opt.value = '';
+      opt.textContent = 'No authorized roots';
+      select.appendChild(opt);
+    } else {
+      roots.forEach((r) => {
+        const opt = document.createElement('option');
+        opt.value = r.id;
+        opt.textContent = `${r.id} (${r.path})`;
+        select.appendChild(opt);
+      });
+      select.value = roots.some((r) => r.id === prev) ? prev : roots[0].id;
+    }
+    await loadProjectMemoryForSelectedRoot();
+  }
+
+  document.getElementById('pm-root-select').addEventListener('change', () => {
+    loadProjectMemoryForSelectedRoot().catch((err) => showToast(err.message, true));
+  });
+
+  document.getElementById('pm-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const rootId = document.getElementById('pm-root-select').value;
+    if (!rootId) return;
+    const seq = ++pmRequestSeq;
+    try {
+      const view = await api(`/api/project-memory/${encodeURIComponent(rootId)}`, {
+        method: 'POST',
+        body: JSON.stringify({
+          current_work: document.getElementById('pm-current-work').value,
+          next_step: document.getElementById('pm-next-step').value,
+          decisions_constraints: document.getElementById('pm-decisions').value,
+          verification: document.getElementById('pm-verification').value,
+        }),
+      });
+      if (seq !== pmRequestSeq || document.getElementById('pm-root-select').value !== rootId) {
+        return;
+      }
+      renderProjectMemoryView(view);
+      showToast(`Saved Project Memory for '${rootId}'`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  });
+
+  function selectPreviewForManualCopy() {
+    const previewEl = document.getElementById('pm-preview');
+    if (window.getSelection && document.createRange) {
+      const range = document.createRange();
+      range.selectNodeContents(previewEl);
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    }
+    previewEl.scrollIntoView({ block: 'nearest' });
+  }
+
+  document.getElementById('pm-copy-btn').addEventListener('click', async () => {
+    if (!currentProjectMemoryMarkdown) return;
+    try {
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        throw new Error('Clipboard API unavailable');
+      }
+      await navigator.clipboard.writeText(currentProjectMemoryMarkdown);
+      showToast('Copied Project Memory Markdown');
+    } catch (_) {
+      selectPreviewForManualCopy();
+      showToast('Clipboard copy failed — Markdown is selected below, press Ctrl+C to copy manually.', true);
+    }
+  });
+
   async function init() {
     renderGuide('gemini');
     updateInboxToolbar();
     await Promise.all([loadStatus(), loadConfig(), loadRoots(), loadSkills(), loadModules(), loadAudit(), loadInbox()]);
+    await syncProjectMemoryRoots();
     setInterval(() => {
       loadStatus().catch(() => {});
     }, 3000);

@@ -196,6 +196,18 @@ pub struct StateStore {
     status_tx: watch::Sender<u64>,
 }
 
+fn protected_paths_for(paths: &AppPaths) -> Vec<PathBuf> {
+    vec![
+        paths.project_memory_dir(),
+        paths.inbox_dir(),
+        paths.config_path(),
+        paths.roots_path(),
+        paths.skills_state_path(),
+        paths.inbox_state_path(),
+        paths.audit_log_path(),
+    ]
+}
+
 impl StateStore {
     /// Loads `config.json`, `roots.json`, and `skills.json` from `paths` (creating defaults if missing).
     pub fn load_or_init(paths: AppPaths) -> Result<Arc<Self>, ConfigError> {
@@ -236,7 +248,8 @@ impl StateStore {
                 path: r.path,
             })
             .collect();
-        let guard = PathGuard::new(valid_roots.clone())?;
+        let guard =
+            PathGuard::with_protected_paths(valid_roots.clone(), protected_paths_for(&paths))?;
         let persisted_roots = guard.roots().to_vec();
 
         let skills_state: SkillsState = read_json_or_default(&paths.skills_state_path())?;
@@ -383,7 +396,7 @@ impl StateStore {
             path,
         });
 
-        let guard = PathGuard::new(current)?;
+        let guard = PathGuard::with_protected_paths(current, protected_paths_for(&self.paths))?;
         let canonical_roots = guard.roots().to_vec();
         let stored = RootsFile {
             roots: canonical_roots
@@ -411,7 +424,7 @@ impl StateStore {
         let current = self.list_roots();
         let remaining: Vec<RootEntry> = current.into_iter().filter(|r| r.id != id).collect();
 
-        let guard = PathGuard::new(remaining)?;
+        let guard = PathGuard::with_protected_paths(remaining, protected_paths_for(&self.paths))?;
         let canonical_roots = guard.roots().to_vec();
         let stored = RootsFile {
             roots: canonical_roots
@@ -653,5 +666,90 @@ mod tests {
         assert!(found
             .iter()
             .any(|p| fs::canonicalize(p).ok().as_ref() == Some(&canon_cat)));
+    }
+
+    #[test]
+    fn mcp_tools_block_project_memory_even_when_data_dir_overlaps_root() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let ws = tmp.path().join("workspace");
+        let data_dir = ws.join("meldkin-data");
+        fs::create_dir_all(ws.join("src")).expect("src");
+        fs::write(ws.join("src/main.rs"), "fn main() {}\n").expect("main.rs");
+
+        let paths = AppPaths::from_data_dir(&data_dir);
+        let store = StateStore::load_or_init(paths.clone()).expect("load");
+        store
+            .add_root("ws".to_owned(), ws.clone())
+            .expect("add overlapping root");
+
+        let canon_ws = fs::canonicalize(&ws).expect("canon");
+        let saved = crate::project_memory::save_project_memory(
+            &paths,
+            "ws",
+            &canon_ws,
+            crate::project_memory::ProjectMemoryInput {
+                current_work: "TOP_SECRET_MEMORY_MARKER".to_owned(),
+                ..Default::default()
+            },
+        )
+        .expect("save memory");
+        assert!(saved.exists);
+
+        let pm_file = crate::project_memory::memory_file_path(&paths, "ws", &canon_ws);
+        let canon_pm = fs::canonicalize(&pm_file).expect("canon pm");
+        let rel_pm = canon_pm
+            .strip_prefix(&canon_ws)
+            .expect("pm inside ws")
+            .to_string_lossy()
+            .replace('\\', "/");
+
+        let ctx = store.tool_context();
+        let guard = ctx.guard_snapshot();
+
+        // Direct read_file and list_dir must block/hide project_memory.
+        let read_err = crate::tools::fs_tools::read_file(&guard, "ws", &rel_pm, None)
+            .expect_err("must block direct read of project_memory");
+        assert!(matches!(
+            read_err,
+            crate::tools::ToolError::PathGuard(PathGuardError::SensitivePathBlocked(_))
+        ));
+
+        let dir_list =
+            crate::tools::fs_tools::list_dir(&guard, "ws", Some("meldkin-data"), None).expect("ld");
+        let names: Vec<&str> = dir_list["entries"]
+            .as_array()
+            .expect("entries")
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+        assert!(!names.contains(&"project_memory"));
+
+        // find_files and search_code must not return project_memory contents.
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let found =
+            crate::tools::search_tools::find_files(&guard, "ws", "*", None, None, None, &cancel)
+                .expect("find_files");
+        let files: Vec<&str> = found["matches"]
+            .as_array()
+            .expect("matches")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(files.contains(&"src/main.rs"));
+        assert!(!files.iter().any(|f| f.contains("project_memory")));
+
+        let hits = crate::tools::search_tools::search_code(
+            &guard,
+            "ws",
+            "TOP_SECRET_MEMORY_MARKER",
+            None,
+            false,
+            false,
+            None,
+            None,
+            &cancel,
+        )
+        .expect("search_code");
+        assert!(hits["matches"].as_array().expect("hits").is_empty());
     }
 }

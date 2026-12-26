@@ -3,6 +3,9 @@
 pub mod config;
 pub mod dashboard;
 pub mod paths;
+pub mod project_memory;
 pub mod relay_client;
 pub mod security;
 pub mod tools;
+#[cfg(target_os = "windows")]
+pub mod tray;

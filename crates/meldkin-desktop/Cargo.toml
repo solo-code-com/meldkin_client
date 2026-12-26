@@ -31,3 +31,7 @@ uuid.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 tower.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = { version = "0.24", default-features = false }
+windows-sys = { version = "0.59", features = ["Win32_UI_WindowsAndMessaging"] }

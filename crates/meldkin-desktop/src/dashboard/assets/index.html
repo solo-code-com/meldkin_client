@@ -27,6 +27,7 @@
         <button class="nav-item" data-tab="roots">Roots</button>
         <button class="nav-item" data-tab="skills">Skills</button>
         <button class="nav-item" data-tab="modules">Modules</button>
+        <button class="nav-item" data-tab="project-memory">Project Memory</button>
         <button class="nav-item" data-tab="activity">Activity &amp; Inbox</button>
         <button class="nav-item" data-tab="settings">Settings</button>
       </nav>
@@ -198,6 +199,66 @@
           <div class="card">
             <h2>Upcoming Add-ons</h2>
             <div id="modules-upcoming" class="module-grid"></div>
+          </div>
+        </section>
+
+        <!-- TAB: PROJECT MEMORY -->
+        <section id="tab-project-memory" class="panel">
+          <header class="page-header">
+            <div>
+              <h1>Project Memory (v1)</h1>
+              <p class="muted">Manual per-root handoff notes stored locally in <code>DATA_DIR</code>. Never exposed to workspace MCP tools.</p>
+            </div>
+            <span class="pill" id="pm-git-badge">No root selected</span>
+          </header>
+
+          <div class="card">
+            <div class="pm-toolbar">
+              <div class="field" style="flex:1;min-width:220px">
+                <label for="pm-root-select">Authorized Root</label>
+                <select id="pm-root-select"></select>
+              </div>
+              <div class="muted" id="pm-updated-meta"></div>
+            </div>
+            <div id="pm-stale-banner" class="warn-banner hidden" role="alert"></div>
+            <div id="pm-corrupt-banner" class="warn-banner hidden" role="alert"></div>
+            <div id="pm-truncated-banner" class="warn-banner hidden" role="status"></div>
+          </div>
+
+          <div class="pm-split">
+            <div class="card">
+              <h2>Work State</h2>
+              <form id="pm-form" class="stack-form">
+                <div class="field">
+                  <label for="pm-current-work">Current Work <span class="muted">(max 1500 bytes)</span></label>
+                  <textarea id="pm-current-work" rows="3" placeholder="What you are actively working on in this root..."></textarea>
+                </div>
+                <div class="field">
+                  <label for="pm-next-step">Next Step <span class="muted">(max 1000 bytes)</span></label>
+                  <textarea id="pm-next-step" rows="2" placeholder="Immediate next action for the next AI session..."></textarea>
+                </div>
+                <div class="field">
+                  <label for="pm-decisions">Decisions &amp; Constraints <span class="muted">(max 2000 bytes)</span></label>
+                  <textarea id="pm-decisions" rows="3" placeholder="Key architectural decisions, rules, or gotchas..."></textarea>
+                </div>
+                <div class="field">
+                  <label for="pm-verification">Verification <span class="muted">(max 1000 bytes)</span></label>
+                  <textarea id="pm-verification" rows="2" placeholder="Commands or checks that prove correctness..."></textarea>
+                </div>
+                <div class="actions">
+                  <button type="submit" id="pm-save-btn" class="btn primary">Save Memory</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Markdown Handoff Preview</h2>
+                <button type="button" id="pm-copy-btn" class="btn secondary">Copy Markdown</button>
+              </div>
+              <p class="muted" style="margin-top:0">Preview matches the exact 4 KB-capped, secret-redacted Markdown copied to clipboard.</p>
+              <pre id="pm-preview" class="code-preview pm-preview-box">Select an authorized root to view or create its Project Memory handoff.</pre>
+            </div>
           </div>
         </section>
 

@@ -51,6 +51,9 @@ pub fn list_dir(
                 continue;
             }
         }
+        if guard.is_protected_path(&entry_path) {
+            continue;
+        }
         let file_type = entry.file_type()?;
         let kind = if file_type.is_dir() {
             "dir"

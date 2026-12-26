@@ -200,6 +200,9 @@ pub fn find_files(
         let Some(rel_str) = normalize_rel(&root_entry.path, entry.path()) else {
             continue;
         };
+        if guard.is_protected_path(entry.path()) {
+            continue;
+        }
         let file_name = entry.file_name().to_string_lossy();
         if glob_matches(pattern, &rel_str) || glob_matches(pattern, &file_name) {
             if matches.len() >= cap {
@@ -292,6 +295,9 @@ pub fn search_code(
         let Some(rel_str) = normalize_rel(&root_entry.path, entry.path()) else {
             continue;
         };
+        if guard.is_protected_path(entry.path()) {
+            continue;
+        }
 
         let _ = searcher.search_path(
             &matcher,

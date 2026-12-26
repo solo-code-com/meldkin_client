@@ -93,6 +93,10 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/skills", get(get_skills))
         .route("/skills/toggle", post(post_toggle_skill))
         .route("/modules", get(get_modules))
+        .route(
+            "/project-memory/{root_id}",
+            get(get_project_memory).post(post_project_memory),
+        )
         .route("/audit", get(get_audit))
         .route("/inbox", get(get_inbox))
         .route("/inbox/clear-done", post(post_clear_done_inbox))
@@ -520,11 +524,11 @@ async fn get_modules(State(state): State<DashboardState>) -> Json<Value> {
         },
         ModuleDto {
             id: "project-memory",
-            name: "Project Memory & Context Packer",
-            status: "coming_soon",
-            tier: "pro",
+            name: "Project Memory (v1)",
+            status: "active",
+            tier: "free",
             description:
-                "Cross-AI auto-compacted project state shared across Gemini, Claude, and ChatGPT."
+                "Manual per-root work handoff (current work, next step, decisions, verification) with Git staleness check and Markdown copy."
                     .to_owned(),
             skills_enabled: None,
         },
@@ -737,6 +741,86 @@ async fn post_clear_done_inbox(
     Ok(Json(json!({ "deleted": deleted })))
 }
 
+fn resolve_authorized_root(
+    state: &DashboardState,
+    root_id: &str,
+) -> Result<PathBuf, (StatusCode, Json<Value>)> {
+    let entry = state
+        .store
+        .list_roots()
+        .into_iter()
+        .find(|r| r.id == root_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": format!("root '{root_id}' is not in allowed roots") })),
+            )
+        })?;
+    fs::canonicalize(&entry.path).map_err(|_| {
+        (
+            StatusCode::NOT_FOUND,
+            Json(json!({ "error": format!("root directory '{}' is unavailable", entry.id) })),
+        )
+    })
+}
+
+async fn get_project_memory(
+    State(state): State<DashboardState>,
+    AxumPath(root_id): AxumPath<String>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let canonical_root = resolve_authorized_root(&state, &root_id)?;
+    let paths = state.store.paths().clone();
+    let view = tokio::task::spawn_blocking(move || {
+        crate::project_memory::load_project_memory(&paths, &root_id, &canonical_root)
+    })
+    .await
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("project memory task failed: {err}") })),
+        )
+    })?;
+    let val = serde_json::to_value(view).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("serialization failed: {err}") })),
+        )
+    })?;
+    Ok(Json(val))
+}
+
+async fn post_project_memory(
+    State(state): State<DashboardState>,
+    AxumPath(root_id): AxumPath<String>,
+    Json(input): Json<crate::project_memory::ProjectMemoryInput>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let canonical_root = resolve_authorized_root(&state, &root_id)?;
+    let paths = state.store.paths().clone();
+    let view = tokio::task::spawn_blocking(move || {
+        crate::project_memory::save_project_memory(&paths, &root_id, &canonical_root, input)
+    })
+    .await
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("project memory task failed: {err}") })),
+        )
+    })?
+    .map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("failed to save project memory: {err}") })),
+        )
+    })?;
+    let val = serde_json::to_value(view).map_err(|err| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({ "error": format!("serialization failed: {err}") })),
+        )
+    })?;
+    Ok(Json(val))
+}
+
 fn config_err_to_http(err: ConfigError) -> (StatusCode, Json<Value>) {
     let status = match &err {
         ConfigError::Invalid(_) | ConfigError::PathGuard(_) => StatusCode::BAD_REQUEST,
@@ -937,8 +1021,131 @@ mod tests {
         assert_eq!(modules[0]["status"], "active");
         assert_eq!(modules[1]["id"], "local-skills");
         assert_eq!(modules[1]["skills_enabled"], 1);
-        assert_eq!(modules[2]["status"], "coming_soon");
+        assert_eq!(modules[2]["id"], "project-memory");
+        assert_eq!(modules[2]["status"], "active");
+        assert_eq!(modules[2]["tier"], "free");
+        assert_eq!(modules[3]["status"], "coming_soon");
         assert_eq!(modules[3]["tier"], "pro");
+    }
+
+    #[tokio::test]
+    async fn project_memory_api_requires_token_validates_root_and_persists() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root_a = tmp.path().join("repo-a");
+        let root_b = tmp.path().join("repo-b");
+        fs::create_dir_all(&root_a).expect("root_a");
+        fs::create_dir_all(&root_b).expect("root_b");
+
+        let state = make_test_state(tmp.path());
+        state
+            .store
+            .add_root("proj".to_owned(), root_a.clone())
+            .expect("add root");
+        let app = build_router(state.clone());
+
+        // Missing token -> 401.
+        let unauth = Request::builder()
+            .uri("/api/project-memory/proj")
+            .header(HOST, "127.0.0.1:18099")
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(unauth).await.expect("resp").status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Unknown root -> 404.
+        let missing_root = Request::builder()
+            .uri("/api/project-memory/unknown")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone()
+                .oneshot(missing_root)
+                .await
+                .expect("resp")
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // Save memory -> 200 and returns Markdown handoff.
+        let save_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/project-memory/proj")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"current_work":"Port Project Memory","next_step":"Run tests","decisions_constraints":"Keep 12 MCP tools","verification":"cargo test --workspace"}"#,
+            ))
+            .expect("req");
+        let save_resp = app.clone().oneshot(save_req).await.expect("resp");
+        assert_eq!(save_resp.status(), StatusCode::OK);
+        let save_val: Value = serde_json::from_slice(
+            &to_bytes(save_resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(save_val["exists"], true);
+        let saved_md = save_val["markdown"].as_str().expect("markdown").to_owned();
+        assert!(saved_md.contains("Port Project Memory"));
+
+        // GET reloads persisted state and identical Markdown.
+        let get_req = Request::builder()
+            .uri("/api/project-memory/proj")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        let get_resp = app.clone().oneshot(get_req).await.expect("resp");
+        assert_eq!(get_resp.status(), StatusCode::OK);
+        let get_val: Value = serde_json::from_slice(
+            &to_bytes(get_resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(get_val["markdown"], saved_md);
+
+        // Remove root -> 404; re-add same root_id for repo-b -> fresh empty memory.
+        state.store.remove_root("proj").expect("remove");
+        let removed_req = Request::builder()
+            .uri("/api/project-memory/proj")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        assert_eq!(
+            app.clone()
+                .oneshot(removed_req)
+                .await
+                .expect("resp")
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        state
+            .store
+            .add_root("proj".to_owned(), root_b)
+            .expect("re-add");
+        let reused_req = Request::builder()
+            .uri("/api/project-memory/proj")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        let reused_resp = app.oneshot(reused_req).await.expect("resp");
+        let reused_val: Value = serde_json::from_slice(
+            &to_bytes(reused_resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body"),
+        )
+        .expect("json");
+        assert_eq!(reused_val["exists"], false);
+        assert_eq!(reused_val["record"]["current_work"], "");
     }
 
     #[tokio::test]

@@ -36,11 +36,33 @@ pub enum PathGuardError {
 #[derive(Debug, Clone)]
 pub struct PathGuard {
     roots: Vec<RootEntry>,
+    protected_paths: Vec<PathBuf>,
+}
+
+fn canonicalize_protected_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
 }
 
 impl PathGuard {
     /// Creates a [`PathGuard`] by canonicalizing each configured root directory.
     pub fn new(roots: Vec<RootEntry>) -> Result<Self, PathGuardError> {
+        Self::with_protected_paths(roots, Vec::new())
+    }
+
+    /// Creates a [`PathGuard`] that also blocks access to `protected_paths`
+    /// (for example `DATA_DIR/project_memory`) even if they overlap a root.
+    pub fn with_protected_paths(
+        roots: Vec<RootEntry>,
+        protected_paths: Vec<PathBuf>,
+    ) -> Result<Self, PathGuardError> {
         let mut canonical_roots = Vec::with_capacity(roots.len());
         for entry in roots {
             let canonical =
@@ -53,9 +75,25 @@ impl PathGuard {
                 path: canonical,
             });
         }
+        let canonical_protected = protected_paths
+            .into_iter()
+            .map(|p| canonicalize_protected_path(&p))
+            .collect();
         Ok(Self {
             roots: canonical_roots,
+            protected_paths: canonical_protected,
         })
+    }
+
+    /// Returns `true` if `candidate` falls inside any protected internal path.
+    pub fn is_protected_path(&self, candidate: &Path) -> bool {
+        if self.protected_paths.is_empty() {
+            return false;
+        }
+        let resolved = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+        self.protected_paths
+            .iter()
+            .any(|protected| resolved.starts_with(protected))
     }
 
     /// Returns all configured canonicalized roots.
@@ -100,7 +138,11 @@ impl PathGuard {
         allowed_roots: Option<&[String]>,
     ) -> Result<PathBuf, PathGuardError> {
         let root = self.resolve_root(root_id, allowed_roots)?;
-        resolve_path_in_dir(&root.path, rel_path)
+        let resolved = resolve_path_in_dir(&root.path, rel_path)?;
+        if self.is_protected_path(&resolved) {
+            return Err(PathGuardError::SensitivePathBlocked(rel_path.to_owned()));
+        }
+        Ok(resolved)
     }
 }
 
