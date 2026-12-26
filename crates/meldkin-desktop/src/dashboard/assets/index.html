@@ -376,6 +376,32 @@
               </div>
             </form>
           </div>
+
+          <div class="card">
+            <h2>Send Feedback &amp; Bug Reports</h2>
+            <p class="muted" style="margin-top:0">Report a bug or suggest a feature upgrade directly to the Meldkin team.</p>
+            <form id="feedback-form" class="form-grid">
+              <div class="field">
+                <label for="fb-category">Type</label>
+                <select id="fb-category">
+                  <option value="feature">Feature Request / Upgrade</option>
+                  <option value="bug">Bug Report</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="fb-title">Title</label>
+                <input id="fb-title" type="text" minlength="5" maxlength="120" required placeholder="Short summary (5-120 chars)">
+              </div>
+              <div class="field">
+                <label for="fb-message">Details</label>
+                <textarea id="fb-message" rows="4" minlength="15" maxlength="2000" required placeholder="Describe what happened or what you would like improved (15-2000 chars)..."></textarea>
+              </div>
+              <div class="actions">
+                <button type="submit" id="fb-submit-btn" class="btn primary">Send Feedback</button>
+                <span id="fb-status-msg" class="muted"></span>
+              </div>
+            </form>
+          </div>
         </section>
       </div>
     </main>

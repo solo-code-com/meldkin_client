@@ -908,6 +908,35 @@
     }
   });
 
+  const feedbackForm = document.getElementById('feedback-form');
+  if (feedbackForm) {
+    feedbackForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const btn = document.getElementById('fb-submit-btn');
+      const statusEl = document.getElementById('fb-status-msg');
+      btn.disabled = true;
+      statusEl.textContent = 'Sending...';
+      try {
+        await api('/api/feedback', {
+          method: 'POST',
+          body: JSON.stringify({
+            category: document.getElementById('fb-category').value,
+            title: document.getElementById('fb-title').value,
+            message: document.getElementById('fb-message').value,
+          }),
+        });
+        feedbackForm.reset();
+        statusEl.textContent = 'Thank you! Feedback received.';
+        showToast('Feedback sent to Meldkin team');
+      } catch (err) {
+        statusEl.textContent = err.message;
+        showToast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
+
   async function init() {
     renderGuide('gemini');
     updateInboxToolbar();

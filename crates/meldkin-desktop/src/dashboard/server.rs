@@ -105,6 +105,7 @@ pub fn build_router(state: DashboardState) -> Router {
         .route("/status", get(get_status))
         .route("/kill-switch", post(post_kill_switch))
         .route("/config", get(get_config).post(post_config))
+        .route("/feedback", post(post_feedback))
         .route("/pair/start", post(post_pair_start))
         .route("/update/status", get(get_update_status))
         .route("/update/apply", post(post_update_apply))
@@ -296,6 +297,83 @@ async fn post_config(
         .update_config(update)
         .map_err(config_err_to_http)?;
     Ok(Json(json!(view)))
+}
+
+#[derive(Deserialize)]
+struct SubmitFeedbackBody {
+    category: String,
+    title: String,
+    message: String,
+}
+
+async fn post_feedback(
+    State(state): State<DashboardState>,
+    Json(body): Json<SubmitFeedbackBody>,
+) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let category = body.category.trim().to_ascii_lowercase();
+    if category != "feature" && category != "bug" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Category must be 'feature' or 'bug'." })),
+        ));
+    }
+    let title = body.title.trim();
+    if !(5..=120).contains(&title.chars().count()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Title must be between 5 and 120 characters." })),
+        ));
+    }
+    let message = body.message.trim();
+    if !(15..=2000).contains(&message.chars().count()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Description must be between 15 and 2000 characters." })),
+        ));
+    }
+
+    let cfg = state.store.config_snapshot();
+    let url = format!("{}/api/feedback", relay_http_base(&cfg.relay_url));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()
+        .map_err(|err| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "error": format!("failed to create HTTP client: {err}") })),
+            )
+        })?;
+
+    let mut req = client.post(&url).json(&json!({
+        "category": category,
+        "title": title,
+        "message": message,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "os": std::env::consts::OS,
+    }));
+
+    let tok = cfg.device_token.trim();
+    if !tok.is_empty() {
+        req = req.bearer_auth(tok).header("x-device-id", &cfg.device_id);
+    }
+
+    let resp = req.send().await.map_err(|err| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("failed to reach relay: {err}") })),
+        )
+    })?;
+
+    let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let payload: Value = resp
+        .json()
+        .await
+        .unwrap_or_else(|_| json!({ "error": "unexpected relay response" }));
+    if status.is_success() {
+        Ok(Json(payload))
+    } else {
+        Err((status, Json(payload)))
+    }
 }
 
 #[derive(Serialize)]
@@ -1720,5 +1798,41 @@ mod tests {
             .expect("req3");
         let packs_resp = app.oneshot(packs_req).await.expect("resp3");
         assert_eq!(packs_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn feedback_route_enforces_guards_and_validates_payload() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let app = build_router(state.clone());
+
+        let no_token = Request::builder()
+            .method(Method::POST)
+            .uri("/api/feedback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"category":"bug","title":"Valid title","message":"Valid detailed description here."}"#,
+            ))
+            .expect("req");
+        assert_eq!(
+            app.clone().oneshot(no_token).await.expect("resp").status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let bad_payload = Request::builder()
+            .method(Method::POST)
+            .uri("/api/feedback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"category":"other","title":"Hi","message":"Short"}"#,
+            ))
+            .expect("req2");
+        assert_eq!(
+            app.oneshot(bad_payload).await.expect("resp2").status(),
+            StatusCode::BAD_REQUEST
+        );
     }
 }
