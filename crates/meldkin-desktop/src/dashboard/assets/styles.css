@@ -540,6 +540,17 @@ th { color: var(--text-muted); font-size: 12px; font-weight: 500; }
 .toast.error { border-color: var(--red); }
 .hidden { display: none; }
 
+.lang-select {
+  width: 100%;
+  background: var(--bg-card);
+  color: var(--text);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 7px 10px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
 .pm-toolbar {
   display: flex;
   justify-content: space-between;

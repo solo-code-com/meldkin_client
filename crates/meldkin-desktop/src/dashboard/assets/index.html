@@ -18,26 +18,27 @@
         </div>
         <div>
           <div class="brand-name">Meldkin</div>
-          <div class="brand-sub">Local MCP Agent</div>
+          <div class="brand-sub" data-i18n="brand_sub">Local MCP Agent</div>
         </div>
       </div>
 
       <nav class="nav" role="tablist" aria-label="Dashboard sections">
-        <button class="nav-item active" data-tab="overview">Overview</button>
-        <button class="nav-item" data-tab="roots">Roots</button>
-        <button class="nav-item" data-tab="skills">Skills</button>
-        <button class="nav-item" data-tab="modules">Modules</button>
-        <button class="nav-item" data-tab="project-memory">Project Memory</button>
-        <button class="nav-item" data-tab="activity">Activity &amp; Inbox</button>
-        <button class="nav-item" data-tab="settings">Settings</button>
+        <button class="nav-item active" data-tab="overview" data-i18n="nav_overview">Overview</button>
+        <button class="nav-item" data-tab="roots" data-i18n="nav_roots">Roots</button>
+        <button class="nav-item" data-tab="skills" data-i18n="nav_skills">Skills</button>
+        <button class="nav-item" data-tab="modules" data-i18n="nav_modules">Modules</button>
+        <button class="nav-item" data-tab="project-memory" data-i18n="nav_pm">Project Memory</button>
+        <button class="nav-item" data-tab="activity" data-i18n="nav_activity">Activity &amp; Inbox</button>
+        <button class="nav-item" data-tab="settings" data-i18n="nav_settings">Settings</button>
       </nav>
 
       <div class="sidebar-footer">
+        <select id="lang-select" class="lang-select" aria-label="Language"></select>
         <div class="relay-pill">
           <span class="dot offline" id="sidebar-dot"></span>
           <span id="sidebar-status-text">offline</span>
         </div>
-        <button id="kill-switch-btn" class="btn danger full-width">Pause Relay</button>
+        <button id="kill-switch-btn" class="btn danger full-width" data-i18n="pause_relay">Pause Relay</button>
       </div>
     </aside>
 
@@ -49,8 +50,8 @@
         <section id="tab-overview" class="panel active">
           <header class="page-header">
             <div>
-              <h1>Overview</h1>
-              <p class="muted">Stateless local workspace bridge for AI Web MCP clients.</p>
+              <h1 data-i18n="nav_overview">Overview</h1>
+              <p class="muted" data-i18n="ov_sub">Stateless local workspace bridge for AI Web MCP clients.</p>
             </div>
             <div class="header-badges">
               <span class="badge" id="overview-conn-badge">offline</span>
@@ -62,17 +63,17 @@
 
           <div class="kpi-grid">
             <div class="card kpi-card">
-              <div class="kpi-label">Allowed Roots</div>
+              <div class="kpi-label" data-i18n="kpi_roots">Allowed Roots</div>
               <div class="kpi-value" id="kpi-roots">0</div>
-              <div class="kpi-sub">Sandboxed local directories</div>
+              <div class="kpi-sub" data-i18n="kpi_roots_sub">Sandboxed local directories</div>
             </div>
             <div class="card kpi-card">
-              <div class="kpi-label">Active Skills</div>
+              <div class="kpi-label" data-i18n="kpi_skills">Active Skills</div>
               <div class="kpi-value" id="kpi-skills">0</div>
               <div class="kpi-sub" id="kpi-skills-sub">0 total in catalog</div>
             </div>
             <div class="card kpi-card">
-              <div class="kpi-label">Recent Calls</div>
+              <div class="kpi-label" data-i18n="kpi_calls">Recent Calls</div>
               <div class="kpi-value" id="kpi-calls">0</div>
               <div class="kpi-sub" id="kpi-avg-ms">avg 0 ms</div>
             </div>
@@ -81,12 +82,12 @@
           <div class="card">
             <div class="card-head">
               <div>
-                <h2>Connect AI Web</h2>
-                <p class="muted">Add this single MCP endpoint to your AI client after pasting your Device Token in Settings.</p>
+                <h2 data-i18n="connect_title">Connect AI Web</h2>
+                <p class="muted" data-i18n="connect_sub">Add this single MCP endpoint to your AI client after pasting your Device Token in Settings.</p>
               </div>
               <div class="endpoint-row">
                 <code id="endpoint-url" class="mono-code">https://mcp.meldkin.com/mcp</code>
-                <button id="copy-endpoint-btn" class="btn secondary" type="button">Copy URL</button>
+                <button id="copy-endpoint-btn" class="btn secondary" type="button" data-i18n="copy_url">Copy URL</button>
               </div>
             </div>
 
@@ -100,8 +101,8 @@
 
           <div class="card">
             <div class="card-head">
-              <h2>Recent Activity</h2>
-              <button id="goto-activity-btn" class="btn ghost" type="button">View all</button>
+              <h2 data-i18n="recent_activity">Recent Activity</h2>
+              <button id="goto-activity-btn" class="btn ghost" type="button" data-i18n="view_all">View all</button>
             </div>
             <div class="table-wrap">
               <table>
@@ -118,18 +119,18 @@
         <section id="tab-roots" class="panel">
           <header class="page-header">
             <div>
-              <h1>Workspace Roots</h1>
-              <p class="muted">Only directories listed here are readable via MCP tools.</p>
+              <h1 data-i18n="roots_title">Workspace Roots</h1>
+              <p class="muted" data-i18n="roots_sub">Only directories listed here are readable via MCP tools.</p>
             </div>
           </header>
 
           <div class="card">
-            <h2>Add Workspace Root</h2>
+            <h2 data-i18n="add_root_title">Add Workspace Root</h2>
             <form id="root-form" class="inline-form">
               <input id="root-id" type="text" placeholder="Root ID (e.g. meldkin)" required>
               <input id="root-path" type="text" placeholder="Absolute directory path (e.g. F:\Project\meldkin)" required>
-              <button type="button" id="root-browse-btn" class="btn secondary">Browse...</button>
-              <button type="submit" class="btn primary">Add Root</button>
+              <button type="button" id="root-browse-btn" class="btn secondary" data-i18n="browse_btn">Browse...</button>
+              <button type="submit" class="btn primary" data-i18n="add_root_btn">Add Root</button>
             </form>
             <p class="note-box">
               <strong>Auto-blocked sensitive paths:</strong> <code>.env</code>, <code>.env.*</code>,
@@ -139,7 +140,7 @@
           </div>
 
           <div class="card">
-            <h2>Configured Roots</h2>
+            <h2 data-i18n="configured_roots">Configured Roots</h2>
             <div id="roots-list" class="roots-list"></div>
           </div>
         </section>
@@ -148,15 +149,15 @@
         <section id="tab-skills" class="panel">
           <header class="page-header">
             <div>
-              <h1>Skill Catalog</h1>
-              <p class="muted">Control which local agent skills are exposed via <code>list_skills</code>.</p>
+              <h1 data-i18n="skills_title">Skill Catalog</h1>
+              <p class="muted" data-i18n="skills_sub">Control which local agent skills are exposed via <code>list_skills</code>.</p>
             </div>
             <span class="pill" id="skills-counter">0 enabled / 0 total</span>
           </header>
 
           <div class="card">
             <div class="filter-bar">
-              <input id="skills-search" type="search" placeholder="Search skills by name, id, or description...">
+              <input id="skills-search" type="search" data-i18n-placeholder="search_skills_ph" placeholder="Search skills by name, id, or description...">
               <select id="skills-category">
                 <option value="">All categories</option>
               </select>
@@ -172,12 +173,12 @@
           </div>
 
           <div class="card">
-            <h2>Custom Skill Directories</h2>
+            <h2 data-i18n="custom_skill_dirs">Custom Skill Directories</h2>
             <p class="muted">One directory path per line. Changes reload the skill catalog immediately.</p>
             <form id="skill-dirs-form" class="stack-form">
               <textarea id="skill-dirs-input" rows="3" placeholder="skills-catalog"></textarea>
               <div class="actions">
-                <button type="submit" class="btn primary">Save Skill Directories</button>
+                <button type="submit" class="btn primary" data-i18n="save_skill_dirs">Save Skill Directories</button>
               </div>
             </form>
           </div>
@@ -187,17 +188,17 @@
         <section id="tab-modules" class="panel">
           <header class="page-header">
             <div>
-              <h1>Modules</h1>
-              <p class="muted">Core workspace tools and upcoming add-on capabilities.</p>
+              <h1 data-i18n="modules_title">Modules</h1>
+              <p class="muted" data-i18n="modules_sub">Core workspace tools and upcoming add-on capabilities.</p>
             </div>
           </header>
 
           <div class="card">
-            <h2>Installed (Free Core)</h2>
+            <h2 data-i18n="installed_free">Installed (Free Core)</h2>
             <div id="modules-active" class="module-grid"></div>
           </div>
           <div class="card">
-            <h2>Upcoming Add-ons</h2>
+            <h2 data-i18n="upcoming_addons">Upcoming Add-ons</h2>
             <div id="modules-upcoming" class="module-grid"></div>
           </div>
         </section>
@@ -206,8 +207,8 @@
         <section id="tab-project-memory" class="panel">
           <header class="page-header">
             <div>
-              <h1>Project Memory (v1)</h1>
-              <p class="muted">Manual per-root handoff notes stored locally in <code>DATA_DIR</code>. Never exposed to workspace MCP tools.</p>
+              <h1 data-i18n="pm_title">Project Memory (v1)</h1>
+              <p class="muted" data-i18n="pm_sub">Manual per-root handoff notes stored locally in <code>DATA_DIR</code>. Never exposed to workspace MCP tools.</p>
             </div>
             <span class="pill" id="pm-git-badge">No root selected</span>
           </header>
@@ -215,7 +216,7 @@
           <div class="card">
             <div class="pm-toolbar">
               <div class="field" style="flex:1;min-width:220px">
-                <label for="pm-root-select">Authorized Root</label>
+                <label for="pm-root-select" data-i18n="auth_root">Authorized Root</label>
                 <select id="pm-root-select"></select>
               </div>
               <div class="muted" id="pm-updated-meta"></div>
@@ -227,34 +228,34 @@
 
           <div class="pm-split">
             <div class="card">
-              <h2>Work State</h2>
+              <h2 data-i18n="work_state">Work State</h2>
               <form id="pm-form" class="stack-form">
                 <div class="field">
-                  <label for="pm-current-work">Current Work <span class="muted">(max 1500 bytes)</span></label>
+                  <label for="pm-current-work"><span data-i18n="pm_cw">Current Work</span> <span class="muted">(max 1500 bytes)</span></label>
                   <textarea id="pm-current-work" rows="3" placeholder="What you are actively working on in this root..."></textarea>
                 </div>
                 <div class="field">
-                  <label for="pm-next-step">Next Step <span class="muted">(max 1000 bytes)</span></label>
+                  <label for="pm-next-step"><span data-i18n="pm_ns">Next Step</span> <span class="muted">(max 1000 bytes)</span></label>
                   <textarea id="pm-next-step" rows="2" placeholder="Immediate next action for the next AI session..."></textarea>
                 </div>
                 <div class="field">
-                  <label for="pm-decisions">Decisions &amp; Constraints <span class="muted">(max 2000 bytes)</span></label>
+                  <label for="pm-decisions"><span data-i18n="pm_dc">Decisions &amp; Constraints</span> <span class="muted">(max 2000 bytes)</span></label>
                   <textarea id="pm-decisions" rows="3" placeholder="Key architectural decisions, rules, or gotchas..."></textarea>
                 </div>
                 <div class="field">
-                  <label for="pm-verification">Verification <span class="muted">(max 1000 bytes)</span></label>
+                  <label for="pm-verification"><span data-i18n="pm_vf">Verification</span> <span class="muted">(max 1000 bytes)</span></label>
                   <textarea id="pm-verification" rows="2" placeholder="Commands or checks that prove correctness..."></textarea>
                 </div>
                 <div class="actions">
-                  <button type="submit" id="pm-save-btn" class="btn primary">Save Memory</button>
+                  <button type="submit" id="pm-save-btn" class="btn primary" data-i18n="save_memory">Save Memory</button>
                 </div>
               </form>
             </div>
 
             <div class="card">
               <div class="card-head">
-                <h2>Markdown Handoff Preview</h2>
-                <button type="button" id="pm-copy-btn" class="btn secondary">Copy Markdown</button>
+                <h2 data-i18n="pm_preview_t">Markdown Handoff Preview</h2>
+                <button type="button" id="pm-copy-btn" class="btn secondary" data-i18n="copy_md">Copy Markdown</button>
               </div>
               <p class="muted" style="margin-top:0">Preview matches the exact 4 KB-capped, secret-redacted Markdown copied to clipboard.</p>
               <pre id="pm-preview" class="code-preview pm-preview-box">Select an authorized root to view or create its Project Memory handoff.</pre>
@@ -266,17 +267,17 @@
         <section id="tab-activity" class="panel">
           <header class="page-header">
             <div>
-              <h1>Activity &amp; Inbox</h1>
+              <h1 data-i18n="act_title">Activity &amp; Inbox</h1>
               <p class="muted">Metadata-only audit trail and task specs saved via <code>submit_task_spec</code>.</p>
             </div>
-            <button id="refresh-activity-btn" class="btn secondary" type="button">Refresh</button>
+            <button id="refresh-activity-btn" class="btn secondary" type="button" data-i18n="refresh_btn">Refresh</button>
           </header>
 
           <div class="card">
             <div class="card-head">
-              <h2>Task Spec Inbox</h2>
+              <h2 data-i18n="inbox_title">Task Spec Inbox</h2>
               <div class="actions">
-                <button id="inbox-clear-done-btn" class="btn secondary" type="button">Clear Done</button>
+                <button id="inbox-clear-done-btn" class="btn secondary" type="button" data-i18n="clear_done">Clear Done</button>
               </div>
             </div>
             <div class="inbox-split">
@@ -287,9 +288,9 @@
                 <div class="inbox-toolbar">
                   <span id="inbox-selected-name" class="mono-code muted">Select an item</span>
                   <div class="actions">
-                    <button id="inbox-toggle-status-btn" class="btn secondary" type="button" disabled>Mark Done</button>
-                    <button id="inbox-copy-btn" class="btn secondary" type="button" disabled>Copy Markdown</button>
-                    <button id="inbox-delete-btn" class="btn danger" type="button" disabled>Delete</button>
+                    <button id="inbox-toggle-status-btn" class="btn secondary" type="button" disabled data-i18n="mark_done">Mark Done</button>
+                    <button id="inbox-copy-btn" class="btn secondary" type="button" disabled data-i18n="copy_md">Copy Markdown</button>
+                    <button id="inbox-delete-btn" class="btn danger" type="button" disabled data-i18n="delete_btn">Delete</button>
                   </div>
                 </div>
                 <pre id="inbox-preview" class="code-preview">Select a task spec from the left pane to inspect.</pre>
@@ -298,7 +299,7 @@
           </div>
 
           <div class="card">
-            <h2>Audit Log (Metadata Only)</h2>
+            <h2 data-i18n="audit_title">Audit Log (Metadata Only)</h2>
             <div class="table-wrap">
               <table>
                 <thead>
@@ -314,13 +315,13 @@
         <section id="tab-settings" class="panel">
           <header class="page-header">
             <div>
-              <h1>Settings</h1>
-              <p class="muted">Device identity, Relay WebSocket URL, and authentication token.</p>
+              <h1 data-i18n="settings_title">Settings</h1>
+              <p class="muted" data-i18n="settings_sub">Device identity, Relay WebSocket URL, and authentication token.</p>
             </div>
           </header>
 
           <div class="card">
-            <h2>Device Configuration</h2>
+            <h2 data-i18n="dev_cfg">Device Configuration</h2>
             <form id="config-form" class="form-grid">
               <div class="field">
                 <label for="cfg-device-id">Device ID</label>
@@ -342,8 +343,8 @@
                 <input id="cfg-device-token" type="password" placeholder="Paste token from mcp.meldkin.com/account (blank keeps existing)">
               </div>
               <div class="actions">
-                <button type="submit" class="btn primary">Save Configuration</button>
-                <button type="button" id="clear-token-btn" class="btn secondary">Clear Token</button>
+                <button type="submit" class="btn primary" data-i18n="save_cfg">Save Configuration</button>
+                <button type="button" id="clear-token-btn" class="btn secondary" data-i18n="clear_tok">Clear Token</button>
               </div>
             </form>
           </div>
@@ -352,6 +353,7 @@
     </main>
   </div>
 
+  <script src="/assets/i18n.js"></script>
   <script src="/assets/app.js"></script>
 </body>
 </html>

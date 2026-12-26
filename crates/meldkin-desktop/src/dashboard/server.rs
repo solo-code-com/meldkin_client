@@ -110,6 +110,7 @@ pub fn build_router(state: DashboardState) -> Router {
     Router::new()
         .route("/", get(serve_index))
         .route("/assets/styles.css", get(serve_css))
+        .route("/assets/i18n.js", get(serve_i18n_js))
         .route("/assets/app.js", get(serve_js))
         .nest("/api", api_routes)
         .layer(middleware::from_fn_with_state(state.clone(), host_guard))
@@ -191,6 +192,10 @@ async fn serve_index(State(state): State<DashboardState>) -> Response {
 
 async fn serve_css() -> Response {
     serve_embedded_asset("styles.css", "text/css; charset=utf-8")
+}
+
+async fn serve_i18n_js() -> Response {
+    serve_embedded_asset("i18n.js", "application/javascript; charset=utf-8")
 }
 
 async fn serve_js() -> Response {
@@ -1260,7 +1265,7 @@ mod tests {
             .header(HOST, "127.0.0.1:18099")
             .body(Body::empty())
             .expect("req");
-        let js_resp = app.oneshot(js_req).await.expect("resp");
+        let js_resp = app.clone().oneshot(js_req).await.expect("resp");
         assert_eq!(js_resp.status(), StatusCode::OK);
         let js = String::from_utf8(
             to_bytes(js_resp.into_body(), 1024 * 1024)
@@ -1270,6 +1275,22 @@ mod tests {
         )
         .expect("utf8");
         assert!(!js.contains("innerHTML"));
+
+        let i18n_req = Request::builder()
+            .uri("/assets/i18n.js")
+            .header(HOST, "127.0.0.1:18099")
+            .body(Body::empty())
+            .expect("req");
+        let i18n_resp = app.oneshot(i18n_req).await.expect("resp");
+        assert_eq!(i18n_resp.status(), StatusCode::OK);
+        let i18n_js = String::from_utf8(
+            to_bytes(i18n_resp.into_body(), 1024 * 1024)
+                .await
+                .expect("body")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(!i18n_js.contains("innerHTML"));
     }
 
     #[tokio::test]

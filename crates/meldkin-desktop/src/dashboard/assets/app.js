@@ -112,7 +112,8 @@
     badge.textContent = conn;
 
     const killBtn = document.getElementById('kill-switch-btn');
-    killBtn.textContent = isKilled ? 'Resume Relay' : 'Pause Relay';
+    const tr = (k, fb) => (window.MeldkinI18n ? window.MeldkinI18n.t(k) : fb);
+    killBtn.textContent = isKilled ? tr('resume_relay', 'Resume Relay') : tr('pause_relay', 'Pause Relay');
     killBtn.className = isKilled ? 'btn primary full-width' : 'btn danger full-width';
 
     document.getElementById('endpoint-url').textContent = s.endpoint_url;
@@ -311,7 +312,7 @@
         const openBtn = document.createElement('button');
         openBtn.type = 'button';
         openBtn.className = 'btn secondary';
-        openBtn.textContent = 'Open Project Memory';
+        openBtn.textContent = window.MeldkinI18n ? window.MeldkinI18n.t('open_pm') : 'Open Project Memory';
         openBtn.onclick = async () => {
           activateTab('project-memory');
           await syncProjectMemoryRoots();
@@ -601,6 +602,7 @@
     const truncBanner = document.getElementById('pm-truncated-banner');
 
     const git = view.current_git || {};
+    const tr = (k, fb) => (window.MeldkinI18n ? window.MeldkinI18n.t(k) : fb);
     if (git.status === 'git') {
       const b = git.branch || 'detached';
       const c = git.commit || 'unborn';
@@ -608,10 +610,10 @@
       gitBadge.textContent = `${b} @ ${c}`;
     } else if (git.status === 'non_git') {
       gitBadge.className = 'pill';
-      gitBadge.textContent = 'Not a Git repository';
+      gitBadge.textContent = tr('non_git', 'Not a Git repository');
     } else {
       gitBadge.className = 'pill warn';
-      gitBadge.textContent = 'Git state unavailable';
+      gitBadge.textContent = tr('git_unavail', 'Git state unavailable');
     }
 
     const rec = view.record || {};
