@@ -10,6 +10,23 @@ pub const SCOPE_READ: &str = "mcp:read";
 /// OAuth / MCP scope granting isolated task spec writes into `DATA_DIR/inbox/`.
 pub const SCOPE_INBOX: &str = "mcp:inbox";
 
+/// Maximum number of root summaries accepted in a single `DeviceStatus` frame.
+pub const MAX_DEVICE_STATUS_ROOTS: usize = 64;
+/// Maximum UTF-8 byte length for a `DeviceRootSummary::id`.
+pub const MAX_ROOT_ID_BYTES: usize = 64;
+/// Maximum UTF-8 byte length for a `DeviceRootSummary::label`.
+pub const MAX_ROOT_LABEL_BYTES: usize = 128;
+
+/// Bounded root metadata reported by a Desktop Client in [`WsMessage::DeviceStatus`].
+///
+/// Never carries the full local filesystem path (zero-payload principle).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceRootSummary {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// Tagged WebSocket message frame exchanged between Relay and Desktop Client.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -37,6 +54,8 @@ pub enum WsMessage {
         device_name: String,
         roots_count: u32,
         skills_enabled: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        roots: Option<Vec<DeviceRootSummary>>,
     },
     /// Protocol- or request-level error frame.
     ///
@@ -110,6 +129,10 @@ mod tests {
                     device_name: "workstation".to_owned(),
                     roots_count: 3,
                     skills_enabled: 2,
+                    roots: Some(vec![DeviceRootSummary {
+                        id: "meldkin".to_owned(),
+                        label: Some("meldkin".to_owned()),
+                    }]),
                 },
                 "device_status",
             ),
@@ -137,5 +160,36 @@ mod tests {
             let decoded: WsMessage = serde_json::from_value(value).expect("deserialize variant");
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn device_status_distinguishes_legacy_none_from_empty_some() {
+        let legacy_json = json!({
+            "type": "device_status",
+            "device_name": "legacy-pc",
+            "roots_count": 2,
+            "skills_enabled": 1
+        });
+        let legacy: WsMessage = serde_json::from_value(legacy_json).expect("legacy");
+        assert!(matches!(
+            legacy,
+            WsMessage::DeviceStatus { roots: None, .. }
+        ));
+
+        let empty_json = json!({
+            "type": "device_status",
+            "device_name": "new-pc",
+            "roots_count": 0,
+            "skills_enabled": 1,
+            "roots": []
+        });
+        let empty: WsMessage = serde_json::from_value(empty_json).expect("empty");
+        assert!(matches!(
+            empty,
+            WsMessage::DeviceStatus {
+                roots: Some(ref r),
+                ..
+            } if r.is_empty()
+        ));
     }
 }

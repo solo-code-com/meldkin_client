@@ -4,7 +4,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use meldkin_protocol::envelope::WsMessage;
+use meldkin_protocol::envelope::{
+    DeviceRootSummary, WsMessage, MAX_DEVICE_STATUS_ROOTS, MAX_ROOT_ID_BYTES, MAX_ROOT_LABEL_BYTES,
+};
 use meldkin_protocol::jsonrpc::{JsonRpcRequest, ERR_INTERNAL_ERROR, ERR_INVALID_REQUEST};
 use rand::Rng;
 use serde::Serialize;
@@ -613,13 +615,46 @@ where
     exit_reason
 }
 
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+fn build_device_status_roots(store: &StateStore) -> Vec<DeviceRootSummary> {
+    store
+        .list_roots()
+        .into_iter()
+        .take(MAX_DEVICE_STATUS_ROOTS)
+        .map(|r| {
+            let label = r
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| truncate_utf8_bytes(s, MAX_ROOT_LABEL_BYTES))
+                .filter(|s| !s.is_empty());
+            DeviceRootSummary {
+                id: truncate_utf8_bytes(&r.id, MAX_ROOT_ID_BYTES),
+                label,
+            }
+        })
+        .collect()
+}
+
 async fn send_device_status(out_tx: &mpsc::Sender<Message>, store: &StateStore) {
     let cfg = store.config_snapshot();
     let (roots_count, skills_enabled) = store.tool_context().roots_and_skills_counts();
+    let roots = build_device_status_roots(store);
     let status = WsMessage::DeviceStatus {
         device_name: cfg.device_name,
         roots_count,
         skills_enabled,
+        roots: Some(roots),
     };
     if let Ok(json_str) = serde_json::to_string(&status) {
         let _ = out_tx.send(Message::Text(json_str.into())).await;

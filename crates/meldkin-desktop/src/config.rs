@@ -206,6 +206,8 @@ pub struct StateStore {
     status_tx: watch::Sender<u64>,
     pair_recovery_tx: watch::Sender<u64>,
     token_epoch: std::sync::atomic::AtomicU64,
+    roots_revision: std::sync::atomic::AtomicU64,
+    config_revision: std::sync::atomic::AtomicU64,
     pair_recovery_lock: std::sync::Mutex<()>,
 }
 
@@ -316,6 +318,8 @@ impl StateStore {
             status_tx,
             pair_recovery_tx,
             token_epoch: std::sync::atomic::AtomicU64::new(0),
+            roots_revision: std::sync::atomic::AtomicU64::new(0),
+            config_revision: std::sync::atomic::AtomicU64::new(0),
             pair_recovery_lock: std::sync::Mutex::new(()),
         }))
     }
@@ -326,6 +330,18 @@ impl StateStore {
 
     pub fn token_epoch(&self) -> u64 {
         self.token_epoch.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Monotonically incremented whenever workspace roots are added or removed.
+    pub fn roots_revision(&self) -> u64 {
+        self.roots_revision
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Monotonically incremented whenever `config.json` changes.
+    pub fn config_revision(&self) -> u64 {
+        self.config_revision
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn tool_context(&self) -> Arc<ToolContext> {
@@ -440,6 +456,8 @@ impl StateStore {
             self.bump_status();
         }
 
+        self.config_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let next_ver = self.config_tx.borrow().wrapping_add(1);
         let _ = self.config_tx.send(next_ver);
 
@@ -507,6 +525,8 @@ impl StateStore {
 
     /// Notifies `relay_client` that `config.json` has been committed.
     pub fn notify_config_changed(&self) {
+        self.config_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let next_ver = self.config_tx.borrow().wrapping_add(1);
         let _ = self.config_tx.send(next_ver);
     }
@@ -667,6 +687,8 @@ impl StateStore {
             *roots_lock = canonical_roots.clone();
         }
         self.tool_ctx.reload_roots(guard);
+        self.roots_revision
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.bump_status();
 
         Ok(canonical_roots)
@@ -675,6 +697,7 @@ impl StateStore {
     /// Removes a workspace root by ID, persists `roots.json`, and hot-reloads [`ToolContext`].
     pub fn remove_root(&self, id: &str) -> Result<Vec<RootEntry>, ConfigError> {
         let current = self.list_roots();
+        let orig_len = current.len();
         let remaining: Vec<RootEntry> = current.into_iter().filter(|r| r.id != id).collect();
 
         let guard = PathGuard::with_protected_paths(remaining, protected_paths_for(&self.paths))?;
@@ -695,6 +718,10 @@ impl StateStore {
             *roots_lock = canonical_roots.clone();
         }
         self.tool_ctx.reload_roots(guard);
+        if canonical_roots.len() != orig_len {
+            self.roots_revision
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         self.bump_status();
 
         Ok(canonical_roots)

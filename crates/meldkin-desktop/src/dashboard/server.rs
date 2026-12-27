@@ -261,6 +261,8 @@ struct StatusResponse {
     killed: bool,
     endpoint_url: &'static str,
     roots_count: u32,
+    roots_revision: u64,
+    config_revision: u64,
     skills_enabled: u32,
 }
 
@@ -272,6 +274,8 @@ async fn get_status(State(state): State<DashboardState>) -> Json<StatusResponse>
         killed: state.kill_switch.is_killed(),
         endpoint_url: DEFAULT_MCP_ENDPOINT,
         roots_count,
+        roots_revision: state.store.roots_revision(),
+        config_revision: state.store.config_revision(),
         skills_enabled,
     })
 }
@@ -3485,5 +3489,60 @@ mod tests {
         assert_eq!(b_hits.load(Ordering::SeqCst), 1);
         assert_eq!(state.store.config_snapshot().device_token, tok_b);
         assert!(state.store.load_pending_pair_recovery().is_none());
+    }
+
+    #[tokio::test]
+    async fn status_revisions_increment_on_same_count_root_replace_and_config_update() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = crate::paths::AppPaths::from_data_dir(tmp.path().join("data"));
+        let store = StateStore::load_or_init(paths).expect("init");
+        let root_a = tmp.path().join("root-a");
+        let root_b = tmp.path().join("root-b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+
+        let (_tx, rx) = tokio::sync::watch::channel(RelayConnectionState::Offline);
+        let state = DashboardState::new(Arc::clone(&store), KillSwitch::new(false), rx, 18099);
+        let app = build_router(state.clone());
+
+        let fetch_status = |router: Router, tok: String| async move {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/status")
+                .header(HOST, "127.0.0.1:18099")
+                .header(TOKEN_HEADER, tok)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        };
+
+        let s0 = fetch_status(app.clone(), state.token.clone()).await;
+        assert_eq!(s0["roots_count"], 0);
+        assert_eq!(s0["roots_revision"], 0);
+        let cfg_rev0 = s0["config_revision"].as_u64().unwrap();
+
+        store.add_root("a".to_owned(), root_a).unwrap();
+        let s1 = fetch_status(app.clone(), state.token.clone()).await;
+        assert_eq!(s1["roots_count"], 1);
+        assert_eq!(s1["roots_revision"], 1);
+
+        // Replace 1 root with another: count remains 1, yet roots_revision increments twice.
+        store.remove_root("a").unwrap();
+        store.add_root("b".to_owned(), root_b).unwrap();
+        let s2 = fetch_status(app.clone(), state.token.clone()).await;
+        assert_eq!(s2["roots_count"], 1);
+        assert_eq!(s2["roots_revision"], 3);
+
+        store
+            .update_config(ConfigUpdate {
+                device_name: Some("updated-name".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let s3 = fetch_status(app, state.token.clone()).await;
+        assert!(s3["config_revision"].as_u64().unwrap() > cfg_rev0);
     }
 }
