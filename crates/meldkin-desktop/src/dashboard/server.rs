@@ -5,6 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Path as AxumPath, Request, State};
 use axum::http::header::{CONTENT_TYPE, HOST};
 use axum::http::{HeaderValue, StatusCode};
@@ -474,7 +475,14 @@ struct PairCallbackForm {
     pair_id: String,
 }
 
-async fn post_pair_start(State(state): State<DashboardState>) -> Json<Value> {
+#[derive(Debug, Default, Deserialize)]
+struct PairStartRequest {
+    #[serde(default)]
+    open_browser: bool,
+}
+
+async fn post_pair_start(State(state): State<DashboardState>, body: Bytes) -> Json<Value> {
+    let req = serde_json::from_slice::<PairStartRequest>(&body).unwrap_or_default();
     let pair_state = generate_dashboard_token();
     let cfg = state.store.config_snapshot();
     let token_epoch = state.store.token_epoch();
@@ -498,7 +506,15 @@ async fn post_pair_start(State(state): State<DashboardState>) -> Json<Value> {
         url_encode_component(&callback),
         url_encode_component(&pair_state),
     );
-    Json(json!({ "url": url }))
+    let opened = if req.open_browser && !cfg!(test) {
+        let url_clone = url.clone();
+        tokio::task::spawn_blocking(move || crate::open_url_in_browser(&url_clone))
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    Json(json!({ "url": url, "opened": opened }))
 }
 
 async fn post_pair_callback(
@@ -2343,16 +2359,30 @@ mod tests {
         assert_eq!(store.config_snapshot().device_token, live_cred);
 
         // 3. Disk write failure during Confirm must preserve pending_pair_recovery.json for retry.
+        // On Windows, marking config.json read-only blocks atomic replace; on POSIX, atomic rename
+        // is gated by write permission on the parent directory (data_dir).
         confirm_status.store(200, Ordering::SeqCst);
-        let cfg_path = paths.config_path();
-        let orig_perms = std::fs::metadata(&cfg_path).unwrap().permissions();
-        let mut ro_perms = orig_perms.clone();
-        ro_perms.set_readonly(true);
-        std::fs::set_permissions(&cfg_path, ro_perms).unwrap();
+        #[cfg(windows)]
+        let (perm_target, orig_perms) = {
+            let p = paths.config_path();
+            let orig = std::fs::metadata(&p).unwrap().permissions();
+            let mut ro = orig.clone();
+            ro.set_readonly(true);
+            std::fs::set_permissions(&p, ro).unwrap();
+            (p, orig)
+        };
+        #[cfg(unix)]
+        let (perm_target, orig_perms) = {
+            use std::os::unix::fs::PermissionsExt;
+            let p = paths.data_dir().to_path_buf();
+            let orig = std::fs::metadata(&p).unwrap().permissions();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o555)).unwrap();
+            (p, orig)
+        };
 
         let err_outcome = crate::relay_client::reconcile_pending_pair_recovery(&store).await;
         // Restore original permissions immediately before asserting so tempdir cleanup always succeeds.
-        std::fs::set_permissions(&cfg_path, orig_perms).unwrap();
+        std::fs::set_permissions(&perm_target, orig_perms).unwrap();
 
         assert_eq!(
             err_outcome,

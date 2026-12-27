@@ -82,7 +82,10 @@ async fn main() {
                 _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => {
                     if !*browser_shutdown.borrow() {
                         let url = format!("http://127.0.0.1:{port}");
-                        let _ = tokio::task::spawn_blocking(move || open_url_in_browser(&url)).await;
+                        let _ = tokio::task::spawn_blocking(move || {
+                            meldkin_desktop::open_url_in_browser(&url)
+                        })
+                        .await;
                     }
                 }
                 _ = browser_shutdown.changed() => {}
@@ -139,21 +142,4 @@ fn browser_auto_open_disabled() -> bool {
     std::env::var("MELDKIN_NO_BROWSER")
         .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
         .unwrap_or(false)
-}
-
-fn open_url_in_browser(url: &str) {
-    #[cfg(target_os = "windows")]
-    let res = std::process::Command::new("rundll32.exe")
-        .args(["url.dll,FileProtocolHandler", url])
-        .spawn();
-
-    #[cfg(target_os = "macos")]
-    let res = std::process::Command::new("open").arg(url).spawn();
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let res = std::process::Command::new("xdg-open").arg(url).spawn();
-
-    if let Err(err) = res {
-        tracing::warn!(error = %err, "failed to open dashboard URL in default browser");
-    }
 }

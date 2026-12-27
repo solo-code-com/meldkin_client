@@ -750,10 +750,21 @@
 
   async function startAccountPairing() {
     try {
-      const res = await api('/api/pair/start', { method: 'POST', body: '{}' });
+      const res = await api('/api/pair/start', {
+        method: 'POST',
+        body: JSON.stringify({ open_browser: true }),
+      });
       if (res && res.url) {
-        window.open(res.url, '_blank', 'noopener');
-        showToast('Opened Meldkin pairing page in your browser');
+        if (res.opened) {
+          showToast('Opened Meldkin pairing page in your browser');
+        } else {
+          const win = window.open(res.url, '_blank', 'noopener');
+          if (win) {
+            showToast('Opened Meldkin pairing page in your browser');
+          } else {
+            showToast('Open this link in your browser to pair: ' + res.url, true);
+          }
+        }
       }
     } catch (err) {
       showToast(err.message, true);
