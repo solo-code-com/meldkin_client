@@ -15,7 +15,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::header::{HeaderName, HeaderValue, AUTHORIZATION};
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::config::StateStore;
+use crate::config::{PairResolution, StateStore};
 use crate::tools::ToolDispatcher;
 
 /// Minimum reconnect backoff (1 second).
@@ -76,6 +76,234 @@ impl Default for KillSwitch {
     }
 }
 
+/// Outcome of reconciling a persisted `pending_pair_recovery.json` record with the relay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryOutcome {
+    NoPending,
+    Confirmed,
+    RolledBack,
+    Revoked,
+    Superseded,
+    StillPending,
+    Cancelled,
+}
+
+/// Returns `true` only for definitive 4xx rejections proving the pairing did not take effect.
+/// Transient statuses like `429 Too Many Requests` and `408 Request Timeout` return `false`.
+pub fn is_definitive_pairing_rejection(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_REQUEST
+            | reqwest::StatusCode::UNAUTHORIZED
+            | reqwest::StatusCode::FORBIDDEN
+            | reqwest::StatusCode::NOT_FOUND
+            | reqwest::StatusCode::CONFLICT
+            | reqwest::StatusCode::GONE
+    )
+}
+
+/// Converts a `ws://` or `wss://` relay URL into its HTTP(S) origin base.
+pub fn relay_http_base_url(ws_url: &str) -> String {
+    let trimmed = ws_url.trim().trim_end_matches('/');
+    let http = if let Some(rest) = trimmed.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        trimmed.to_owned()
+    };
+    http.strip_suffix("/ws/client").unwrap_or(&http).to_owned()
+}
+
+/// Sends a single `/account/pair/confirm` request to the relay.
+pub async fn confirm_pairing_once(
+    confirm_url: &str,
+    pair_id: &str,
+    device_id: &str,
+    device_token: &str,
+    timeout: Duration,
+) -> Result<(), (Option<reqwest::StatusCode>, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|err| (None, format!("failed to build HTTP client: {err}")))?;
+
+    match client
+        .post(confirm_url)
+        .json(&serde_json::json!({
+            "pair_id": pair_id,
+            "device_id": device_id,
+            "device_token": device_token,
+        }))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => Ok(()),
+        Ok(resp) => {
+            let status = resp.status();
+            Err((
+                Some(status),
+                format!("relay rejected pairing confirmation ({status})"),
+            ))
+        }
+        Err(err) => Err((None, format!("failed to confirm pairing with relay: {err}"))),
+    }
+}
+
+/// Reconciles any persisted `pending_pair_recovery.json` record with the relay.
+/// Only rolls back to `prev_token` when the relay returns a definitive 4xx rejection;
+/// timeouts/5xx keep the recovery record intact for retry.
+pub async fn reconcile_pending_pair_recovery(store: &StateStore) -> RecoveryOutcome {
+    let (_k_tx, mut kill_rx) = watch::channel(false);
+    let mut config_rx = store.subscribe_config();
+    let (_s_tx, mut shutdown_rx) = watch::channel(false);
+    reconcile_pending_pair_recovery_cancellable(
+        store,
+        &mut kill_rx,
+        &mut config_rx,
+        &mut shutdown_rx,
+        None,
+    )
+    .await
+}
+
+/// Reconciles any persisted `pending_pair_recovery.json` record with the relay while watching
+/// stop/reconfigure signals even during the in-flight HTTP confirm request.
+pub async fn reconcile_pending_pair_recovery_cancellable(
+    store: &StateStore,
+    kill_rx: &mut watch::Receiver<bool>,
+    config_rx: &mut watch::Receiver<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    mut session_done_rx: Option<&mut watch::Receiver<bool>>,
+) -> RecoveryOutcome {
+    if *shutdown_rx.borrow()
+        || *kill_rx.borrow()
+        || session_done_rx.as_ref().is_some_and(|r| *r.borrow())
+    {
+        return RecoveryOutcome::Cancelled;
+    }
+
+    let mut pair_recovery_rx = store.subscribe_pair_recovery();
+    let _ = pair_recovery_rx.borrow_and_update();
+
+    let Some(rec) = store.load_pending_pair_recovery() else {
+        return RecoveryOutcome::NoPending;
+    };
+
+    let confirm_url = format!(
+        "{}/account/pair/confirm",
+        relay_http_base_url(&rec.relay_url)
+    );
+    let confirm_res = tokio::select! {
+        res = confirm_pairing_once(
+            &confirm_url,
+            &rec.pair_id,
+            &rec.device_id,
+            &rec.new_token,
+            Duration::from_secs(8),
+        ) => Some(res),
+        _ = shutdown_rx.changed() => None,
+        _ = kill_rx.changed() => None,
+        _ = config_rx.changed() => None,
+        _ = pair_recovery_rx.changed() => None,
+        _ = async {
+            match session_done_rx.as_deref_mut() {
+                Some(rx) => {
+                    let _ = rx.changed().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        } => None,
+    };
+
+    let Some(res) = confirm_res else {
+        return RecoveryOutcome::Cancelled;
+    };
+
+    if *shutdown_rx.borrow()
+        || *kill_rx.borrow()
+        || session_done_rx.as_ref().is_some_and(|r| *r.borrow())
+        || store.load_pending_pair_recovery().as_ref() != Some(&rec)
+    {
+        return RecoveryOutcome::Cancelled;
+    }
+
+    match res {
+        Ok(()) => match store.apply_pending_pair_resolution(&rec, PairResolution::Confirm) {
+            Ok(true) => RecoveryOutcome::Confirmed,
+            Ok(false) => RecoveryOutcome::Superseded,
+            Err(_) => RecoveryOutcome::StillPending,
+        },
+        Err((Some(status), _)) if status == reqwest::StatusCode::FORBIDDEN => {
+            match store.apply_pending_pair_resolution(&rec, PairResolution::Revoke) {
+                Ok(true) => RecoveryOutcome::Revoked,
+                Ok(false) => RecoveryOutcome::Superseded,
+                Err(_) => RecoveryOutcome::StillPending,
+            }
+        }
+        Err((Some(status), _)) if is_definitive_pairing_rejection(status) => {
+            match store.apply_pending_pair_resolution(&rec, PairResolution::Rollback) {
+                Ok(true) => RecoveryOutcome::RolledBack,
+                Ok(false) => RecoveryOutcome::Superseded,
+                Err(_) => RecoveryOutcome::StillPending,
+            }
+        }
+        Err(_) => RecoveryOutcome::StillPending,
+    }
+}
+
+fn spawn_pending_pair_reconciler(
+    store: Arc<StateStore>,
+    expected: crate::config::PendingPairRecovery,
+    mut kill_rx: watch::Receiver<bool>,
+    mut config_rx: watch::Receiver<u64>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut session_done_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let _ = config_rx.borrow_and_update();
+        let mut pair_recovery_rx = store.subscribe_pair_recovery();
+        let _ = pair_recovery_rx.borrow_and_update();
+        let mut retry_attempt: u32 = 0;
+        loop {
+            if *shutdown_rx.borrow() || *kill_rx.borrow() || *session_done_rx.borrow() {
+                break;
+            }
+            if store.load_pending_pair_recovery().as_ref() != Some(&expected) {
+                break;
+            }
+            let delay = next_backoff_ms(retry_attempt, &mut rand::thread_rng());
+            retry_attempt = retry_attempt.saturating_add(1);
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                _ = shutdown_rx.changed() => break,
+                _ = kill_rx.changed() => break,
+                _ = config_rx.changed() => break,
+                _ = pair_recovery_rx.changed() => break,
+                _ = session_done_rx.changed() => break,
+            }
+            if *shutdown_rx.borrow() || *kill_rx.borrow() || *session_done_rx.borrow() {
+                break;
+            }
+            if store.load_pending_pair_recovery().as_ref() != Some(&expected) {
+                break;
+            }
+            if reconcile_pending_pair_recovery_cancellable(
+                &store,
+                &mut kill_rx,
+                &mut config_rx,
+                &mut shutdown_rx,
+                Some(&mut session_done_rx),
+            )
+            .await
+                != RecoveryOutcome::StillPending
+            {
+                break;
+            }
+        }
+    });
+}
+
 /// Computes Exponential Backoff + Full Jitter bounded in `[1_000, 60_000]` ms.
 pub fn next_backoff_ms(attempt: u32, rng: &mut impl Rng) -> u64 {
     let shift = attempt.min(6);
@@ -116,14 +344,48 @@ pub async fn run(
             continue;
         }
 
+        let _ = config_rx.borrow_and_update();
+        let reconcile_outcome = reconcile_pending_pair_recovery_cancellable(
+            &store,
+            &mut kill_rx,
+            &mut config_rx,
+            &mut shutdown_rx,
+            None,
+        )
+        .await;
+        let still_pending = match reconcile_outcome {
+            RecoveryOutcome::Cancelled => continue,
+            RecoveryOutcome::StillPending => {
+                // Keep any existing valid credential/WS usable while confirm outcome is unknown.
+                tracing::debug!(
+                    "pending pairing confirmation still pending; keeping existing credential"
+                );
+                true
+            }
+            RecoveryOutcome::Revoked => {
+                tracing::warn!("device was revoked on relay during pending pairing recovery");
+                false
+            }
+            RecoveryOutcome::NoPending
+            | RecoveryOutcome::Confirmed
+            | RecoveryOutcome::RolledBack
+            | RecoveryOutcome::Superseded => false,
+        };
+
         let cfg = store.config_snapshot();
         if cfg.device_token.trim().is_empty() {
             let _ = state_tx.send(RelayConnectionState::Unconfigured);
-            attempt = 0;
-            tokio::select! {
-                _ = config_rx.changed() => {}
-                _ = kill_rx.changed() => {}
-                _ = shutdown_rx.changed() => {}
+            if still_pending {
+                let delay = next_backoff_ms(attempt, &mut rand::thread_rng());
+                attempt = attempt.saturating_add(1);
+                wait_backoff_or_wakeup(delay, &mut config_rx, &mut kill_rx, &mut shutdown_rx).await;
+            } else {
+                attempt = 0;
+                tokio::select! {
+                    _ = config_rx.changed() => {}
+                    _ = kill_rx.changed() => {}
+                    _ = shutdown_rx.changed() => {}
+                }
             }
             continue;
         }
@@ -159,6 +421,20 @@ pub async fn run(
                 let _ = state_tx.send(RelayConnectionState::Online);
                 tracing::info!(relay_url = %cfg.relay_url, "connected to meldkin relay");
 
+                let (_session_done_tx, session_done_rx) = watch::channel(false);
+                if still_pending {
+                    if let Some(expected) = store.load_pending_pair_recovery() {
+                        spawn_pending_pair_reconciler(
+                            Arc::clone(&store),
+                            expected,
+                            kill_switch.subscribe(),
+                            store.subscribe_config(),
+                            shutdown_rx.clone(),
+                            session_done_rx,
+                        );
+                    }
+                }
+
                 let exit_reason = handle_connection(
                     ws_stream,
                     &store,
@@ -169,6 +445,7 @@ pub async fn run(
                     &mut shutdown_rx,
                 )
                 .await;
+                let _ = _session_done_tx.send(true);
 
                 if connected_at.elapsed() >= Duration::from_secs(STABLE_CONNECTION_SECS) {
                     attempt = 0;

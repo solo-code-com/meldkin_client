@@ -1960,7 +1960,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "meldkin-desktop"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "axum",
  "directories",
@@ -1993,7 +1993,7 @@ dependencies = [
 
 [[package]]
 name = "meldkin-protocol"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "serde",
  "serde_json",
@@ -2002,7 +2002,7 @@ dependencies = [
 
 [[package]]
 name = "meldkin-tauri"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "meldkin-desktop",
  "tauri",
@@ -2602,9 +2602,9 @@ dependencies = [
 
 [[package]]
 name = "proc-macro2"
-version = "1.0.109"
+version = "1.0.112"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
+checksum = "98498feb02bb59e43915480cf71e8e2f2fa2e787c29705f563aab7b4a7916263"
 dependencies = [
  "unicode-ident",
 ]

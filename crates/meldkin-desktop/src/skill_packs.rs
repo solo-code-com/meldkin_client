@@ -104,7 +104,7 @@ fn pack_id_for(owner: &str, repo: &str) -> String {
     format!("{owner}--{repo}")
 }
 
-fn pack_dir(paths: &AppPaths, pack_id: &str) -> PathBuf {
+pub fn pack_dir(paths: &AppPaths, pack_id: &str) -> PathBuf {
     paths.skill_packs_dir().join(pack_id)
 }
 

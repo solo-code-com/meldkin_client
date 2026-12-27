@@ -88,6 +88,10 @@ impl AppPaths {
         self.data_dir.join("skill_packs.json")
     }
 
+    pub fn pending_pair_recovery_path(&self) -> PathBuf {
+        self.data_dir.join("pending_pair_recovery.json")
+    }
+
     /// Ensures `data_dir`, `inbox_dir`, and `skills-packs` exist on disk.
     pub fn ensure_dirs(&self) -> Result<(), PathError> {
         for dir in [&self.data_dir, &self.inbox_dir(), &self.skill_packs_dir()] {

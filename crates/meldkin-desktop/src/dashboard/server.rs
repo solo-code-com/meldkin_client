@@ -59,6 +59,10 @@ pub fn generate_dashboard_token() -> String {
 #[derive(Debug, Clone)]
 pub struct PendingPair {
     pub state: String,
+    pub relay_url: String,
+    pub device_id: String,
+    pub prev_token: String,
+    pub token_epoch: u64,
     pub expires_at: std::time::Instant,
 }
 
@@ -466,22 +470,29 @@ async fn post_browse_root() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
 struct PairCallbackForm {
     state: String,
     device_token: String,
+    #[serde(default)]
+    pair_id: String,
 }
 
 async fn post_pair_start(State(state): State<DashboardState>) -> Json<Value> {
     let pair_state = generate_dashboard_token();
+    let cfg = state.store.config_snapshot();
+    let token_epoch = state.store.token_epoch();
     {
         let mut slot = state.pending_pair.lock().unwrap_or_else(|e| e.into_inner());
         *slot = Some(PendingPair {
             state: pair_state.clone(),
+            relay_url: cfg.relay_url.clone(),
+            device_id: cfg.device_id.clone(),
+            prev_token: cfg.device_token.clone(),
+            token_epoch,
             expires_at: std::time::Instant::now() + std::time::Duration::from_secs(300),
         });
     }
-    let cfg = state.store.config_snapshot();
     let base = relay_http_base(&cfg.relay_url);
     let callback = format!("http://127.0.0.1:{}/pair/callback", state.port);
     let url = format!(
-        "{base}/account/pair?device_id={}&device_name={}&callback={}&state={}",
+        "{base}/account/pair?device_id={}&device_name={}&callback={}&pair_v=2&state={}",
         url_encode_component(&cfg.device_id),
         url_encode_component(&cfg.device_name),
         url_encode_component(&callback),
@@ -510,32 +521,259 @@ async fn post_pair_callback(
                 // Preserve pending pairing state when a mismatched/forged callback arrives.
                 Err((StatusCode::FORBIDDEN, "invalid pairing state"))
             }
-            Some(_) => {
+            Some(p) => {
+                let captured = p.clone();
                 *slot = None;
-                Ok(())
+                Ok(captured)
             }
         }
     };
-    if let Err((status, msg)) = check {
-        return (status, msg).into_response();
-    }
+    let pending = match check {
+        Ok(p) => p,
+        Err((status, msg)) => return (status, msg).into_response(),
+    };
 
     let token = form.device_token.trim();
     if token.is_empty() || token.len() > 256 {
         return (StatusCode::BAD_REQUEST, "invalid device_token").into_response();
     }
 
-    if let Err(err) = state.store.update_config(ConfigUpdate {
-        device_token: Some(token.to_owned()),
-        ..Default::default()
-    }) {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("failed to save device token: {err}"),
+    let pair_id = form.pair_id.trim();
+    let recovery = match state.store.stage_pair_callback(
+        &pending.relay_url,
+        &pending.device_id,
+        &pending.prev_token,
+        pending.token_epoch,
+        pair_id,
+        token,
+    ) {
+        Ok(crate::config::StageCallbackOutcome::ConfigChanged) => {
+            return (
+                StatusCode::CONFLICT,
+                "relay URL, device, or token changed during pairing; please start pairing again",
+            )
+                .into_response();
+        }
+        Ok(crate::config::StageCallbackOutcome::LegacyCommitted) => {
+            return Redirect::to("/?paired=1").into_response();
+        }
+        Ok(crate::config::StageCallbackOutcome::Staged(rec)) => rec,
+        Err(err) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to stage pairing recovery: {err}"),
+            )
+                .into_response();
+        }
+    };
+
+    let confirm_url = format!(
+        "{}/account/pair/confirm",
+        relay_http_base(&pending.relay_url)
+    );
+    let mut kill_rx = state.kill_switch.subscribe();
+    let mut config_rx = state.store.subscribe_config();
+    let _ = config_rx.borrow_and_update();
+    let mut pair_recovery_rx = state.store.subscribe_pair_recovery();
+    let _ = pair_recovery_rx.borrow_and_update();
+    let (_fallback_tx, fallback_rx) = watch::channel(false);
+    let mut shutdown_rx = state
+        .shutdown_tx
+        .as_ref()
+        .map(|tx| tx.subscribe())
+        .unwrap_or(fallback_rx);
+
+    match confirm_pairing_with_retry(
+        &state.store,
+        &recovery,
+        &confirm_url,
+        pair_id,
+        &pending.device_id,
+        token,
+        &mut kill_rx,
+        &mut config_rx,
+        &mut pair_recovery_rx,
+        &mut shutdown_rx,
+    )
+    .await
+    {
+        ConfirmOutcome::Confirmed => {
+            match state
+                .store
+                .apply_pending_pair_resolution(&recovery, crate::config::PairResolution::Confirm)
+            {
+                Ok(true) => Redirect::to("/?paired=1").into_response(),
+                Ok(false) => (
+                    StatusCode::CONFLICT,
+                    "pairing was superseded by a newer attempt",
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to save device token: {err}"),
+                )
+                    .into_response(),
+            }
+        }
+        ConfirmOutcome::DefinitiveReject(status, msg) => {
+            let resolution = if status == StatusCode::FORBIDDEN {
+                crate::config::PairResolution::Revoke
+            } else {
+                crate::config::PairResolution::Rollback
+            };
+            let _ = state
+                .store
+                .apply_pending_pair_resolution(&recovery, resolution);
+            (status, msg).into_response()
+        }
+        ConfirmOutcome::Cancelled => (
+            StatusCode::ACCEPTED,
+            "Pairing confirmation paused; pending recovery preserved.",
         )
-            .into_response();
+            .into_response(),
+        ConfirmOutcome::Unknown => {
+            // Outcome is unknown (timeout / 429 / 5xx): keep `prev_token` active on any live WS
+            // and keep `pending_pair_recovery.json` for background reconciliation.
+            let store = Arc::clone(&state.store);
+            let expected = recovery;
+            let mut kill_rx = state.kill_switch.subscribe();
+            let mut config_rx = state.store.subscribe_config();
+            let (_fallback_tx, fallback_rx) = watch::channel(false);
+            let mut shutdown_rx = state
+                .shutdown_tx
+                .as_ref()
+                .map(|tx| tx.subscribe())
+                .unwrap_or(fallback_rx);
+            tokio::spawn(async move {
+                let _ = config_rx.borrow_and_update();
+                let mut pair_recovery_rx = store.subscribe_pair_recovery();
+                let _ = pair_recovery_rx.borrow_and_update();
+                for delay_secs in [2_u64, 5, 10, 20, 30] {
+                    if *shutdown_rx.borrow() || *kill_rx.borrow() {
+                        break;
+                    }
+                    if store.load_pending_pair_recovery().as_ref() != Some(&expected) {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(delay_secs)) => {}
+                        _ = shutdown_rx.changed() => break,
+                        _ = kill_rx.changed() => break,
+                        _ = config_rx.changed() => break,
+                        _ = pair_recovery_rx.changed() => break,
+                    }
+                    if *shutdown_rx.borrow() || *kill_rx.borrow() {
+                        break;
+                    }
+                    if store.load_pending_pair_recovery().as_ref() != Some(&expected) {
+                        break;
+                    }
+                    if crate::relay_client::reconcile_pending_pair_recovery_cancellable(
+                        &store,
+                        &mut kill_rx,
+                        &mut config_rx,
+                        &mut shutdown_rx,
+                        None,
+                    )
+                    .await
+                        != crate::relay_client::RecoveryOutcome::StillPending
+                    {
+                        break;
+                    }
+                }
+            });
+            (
+                StatusCode::ACCEPTED,
+                "Pairing pending confirmation with Meldkin Relay; existing connection preserved.",
+            )
+                .into_response()
+        }
     }
-    Redirect::to("/?paired=1").into_response()
+}
+
+enum ConfirmOutcome {
+    Confirmed,
+    DefinitiveReject(StatusCode, String),
+    Unknown,
+    Cancelled,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn confirm_pairing_with_retry(
+    store: &StateStore,
+    expected: &crate::config::PendingPairRecovery,
+    confirm_url: &str,
+    pair_id: &str,
+    device_id: &str,
+    device_token: &str,
+    kill_rx: &mut watch::Receiver<bool>,
+    config_rx: &mut watch::Receiver<u64>,
+    pair_recovery_rx: &mut watch::Receiver<u64>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> ConfirmOutcome {
+    for attempt in 0..3_u64 {
+        if *shutdown_rx.borrow()
+            || *kill_rx.borrow()
+            || store.load_pending_pair_recovery().as_ref() != Some(expected)
+        {
+            return ConfirmOutcome::Cancelled;
+        }
+        if attempt > 0 {
+            let sleep_fut = tokio::time::sleep(std::time::Duration::from_millis(250 * attempt));
+            tokio::select! {
+                _ = sleep_fut => {}
+                _ = shutdown_rx.changed() => return ConfirmOutcome::Cancelled,
+                _ = kill_rx.changed() => return ConfirmOutcome::Cancelled,
+                _ = config_rx.changed() => return ConfirmOutcome::Cancelled,
+                _ = pair_recovery_rx.changed() => return ConfirmOutcome::Cancelled,
+            }
+            if *shutdown_rx.borrow()
+                || *kill_rx.borrow()
+                || store.load_pending_pair_recovery().as_ref() != Some(expected)
+            {
+                return ConfirmOutcome::Cancelled;
+            }
+        }
+
+        let confirm_res = tokio::select! {
+            res = crate::relay_client::confirm_pairing_once(
+                confirm_url,
+                pair_id,
+                device_id,
+                device_token,
+                std::time::Duration::from_secs(8),
+            ) => Some(res),
+            _ = shutdown_rx.changed() => None,
+            _ = kill_rx.changed() => None,
+            _ = config_rx.changed() => None,
+            _ = pair_recovery_rx.changed() => None,
+        };
+
+        let Some(res) = confirm_res else {
+            return ConfirmOutcome::Cancelled;
+        };
+
+        if *shutdown_rx.borrow()
+            || *kill_rx.borrow()
+            || store.load_pending_pair_recovery().as_ref() != Some(expected)
+        {
+            return ConfirmOutcome::Cancelled;
+        }
+
+        match res {
+            Ok(()) => return ConfirmOutcome::Confirmed,
+            Err((Some(status), msg))
+                if crate::relay_client::is_definitive_pairing_rejection(status) =>
+            {
+                let axum_status =
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_REQUEST);
+                return ConfirmOutcome::DefinitiveReject(axum_status, msg);
+            }
+            Err(_) => {}
+        }
+    }
+
+    ConfirmOutcome::Unknown
 }
 
 async fn get_update_status() -> Result<Json<Value>, (StatusCode, Json<Value>)> {
@@ -1834,5 +2072,1388 @@ mod tests {
             app.oneshot(bad_payload).await.expect("resp2").status(),
             StatusCode::BAD_REQUEST
         );
+    }
+
+    #[tokio::test]
+    async fn pair_callback_rolls_back_on_relay_confirm_failure_and_commits_on_success() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        // 0 = 410 Gone (definitive reject), 1 = 500 (lost response / unknown), 2 = 200 OK, 3 = 403 Revoked
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_clone = Arc::clone(&mode);
+
+        let mock_relay = Router::new().route(
+            "/account/pair/confirm",
+            post(move || {
+                let m = mode_clone.load(Ordering::SeqCst);
+                async move {
+                    match m {
+                        0 => (
+                            StatusCode::GONE,
+                            Json(json!({ "error": "pairing session expired" })),
+                        ),
+                        1 => (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            Json(json!({ "error": "transient error / lost response" })),
+                        ),
+                        2 => (StatusCode::OK, Json(json!({ "status": "confirmed" }))),
+                        _ => (
+                            StatusCode::FORBIDDEN,
+                            Json(json!({ "error": "device is revoked" })),
+                        ),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, mock_relay).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        state
+            .store
+            .update_config(ConfigUpdate {
+                relay_url: Some(format!("ws://{addr}/ws/client")),
+                device_token: Some("existing-live-token".to_owned()),
+                ..Default::default()
+            })
+            .expect("set initial config");
+
+        let mut cfg_rx = state.store.subscribe_config();
+        let initial_ver = *cfg_rx.borrow_and_update();
+        let app = build_router(state.clone());
+
+        // 1. Definitive 410 rejection -> rolls back to existing-live-token, clears recovery, does NOT bump config_tx.
+        let start1 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start1_resp = app.clone().oneshot(start1).await.unwrap();
+        let start1_json: Value =
+            serde_json::from_slice(&to_bytes(start1_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        let pair_state1 = start1_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        let fail_cb = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state1}&device_token=unconfirmed-new-tok&pair_id=pair-1"
+            )))
+            .unwrap();
+        let fail_resp = app.clone().oneshot(fail_cb).await.unwrap();
+        assert_eq!(fail_resp.status(), StatusCode::GONE);
+        assert_eq!(
+            state.store.config_snapshot().device_token,
+            "existing-live-token"
+        );
+        assert!(state.store.load_pending_pair_recovery().is_none());
+        assert_eq!(*cfg_rx.borrow(), initial_ver);
+
+        // 2. Confirm returns 429 Too Many Requests (or 500) -> treated as Unknown/StillPending:
+        //    keeps existing-live-token in config.json (does NOT bump config_tx / kick live WS)
+        //    and keeps durable pending_pair_recovery.json on disk.
+        mode.store(1, Ordering::SeqCst);
+        let start2 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start2_resp = app.clone().oneshot(start2).await.unwrap();
+        let start2_json: Value =
+            serde_json::from_slice(&to_bytes(start2_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        let pair_state2 = start2_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        let unknown_cb = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state2}&device_token=confirmed-but-lost-tok&pair_id=pair-2"
+            )))
+            .unwrap();
+        let unknown_resp = app.clone().oneshot(unknown_cb).await.unwrap();
+        assert_eq!(unknown_resp.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            state.store.config_snapshot().device_token,
+            "existing-live-token"
+        );
+        assert_eq!(*cfg_rx.borrow(), initial_ver);
+        assert!(state.store.load_pending_pair_recovery().is_some());
+
+        // Simulate Desktop restart by reloading StateStore from disk, then reconciling once Relay responds 200 OK.
+        mode.store(2, Ordering::SeqCst);
+        let restarted_store =
+            StateStore::load_or_init(state.store.paths().clone()).expect("reload store");
+        let outcome = crate::relay_client::reconcile_pending_pair_recovery(&restarted_store).await;
+        assert_eq!(outcome, crate::relay_client::RecoveryOutcome::Confirmed);
+        assert_eq!(
+            restarted_store.config_snapshot().device_token,
+            "confirmed-but-lost-tok"
+        );
+        assert!(restarted_store.load_pending_pair_recovery().is_none());
+
+        // 3. Restart recovery when device was revoked (403) -> clears token and clears pending recovery.
+        mode.store(3, Ordering::SeqCst);
+        let rev_sample = uuid::Uuid::new_v4().to_string();
+        restarted_store
+            .save_pending_pair_recovery(&crate::config::PendingPairRecovery {
+                pair_id: "pair-rev".to_owned(),
+                device_id: restarted_store.config_snapshot().device_id,
+                relay_url: format!("ws://{addr}/ws/client"),
+                new_token: rev_sample,
+                prev_token: restarted_store.config_snapshot().device_token,
+            })
+            .expect("save rev recovery");
+        let rev_outcome =
+            crate::relay_client::reconcile_pending_pair_recovery(&restarted_store).await;
+        assert_eq!(rev_outcome, crate::relay_client::RecoveryOutcome::Revoked);
+        assert!(restarted_store.config_snapshot().device_token.is_empty());
+        assert!(restarted_store.load_pending_pair_recovery().is_none());
+    }
+
+    #[tokio::test]
+    async fn pair_recovery_preserves_file_on_write_error_ignores_stale_and_allows_ws_on_429() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use std::sync::atomic::{AtomicU16, Ordering};
+
+        let confirm_status = Arc::new(AtomicU16::new(429));
+        let confirm_status_clone = Arc::clone(&confirm_status);
+
+        let mock_app = Router::new()
+            .route(
+                "/account/pair/confirm",
+                post(move || {
+                    let code = confirm_status_clone.load(Ordering::SeqCst);
+                    async move {
+                        let st =
+                            StatusCode::from_u16(code).unwrap_or(StatusCode::TOO_MANY_REQUESTS);
+                        (st, Json(json!({ "status": "mock" })))
+                    }
+                }),
+            )
+            .route(
+                "/ws/client",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        let _ = socket.recv().await;
+                    })
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = crate::paths::AppPaths::from_data_dir(tmp.path().join("data"));
+        let store = StateStore::load_or_init(paths.clone()).expect("init");
+        let ws_url = format!("ws://{addr}/ws/client");
+        let live_cred = uuid::Uuid::new_v4().to_string();
+        let next_cred = uuid::Uuid::new_v4().to_string();
+        store
+            .update_config(ConfigUpdate {
+                relay_url: Some(ws_url.clone()),
+                device_token: Some(live_cred.clone()),
+                ..Default::default()
+            })
+            .expect("set config");
+
+        let rec1 = crate::config::PendingPairRecovery {
+            pair_id: "pair-stale-1".to_owned(),
+            device_id: store.config_snapshot().device_id,
+            relay_url: ws_url.clone(),
+            new_token: next_cred.clone(),
+            prev_token: live_cred.clone(),
+        };
+        store.save_pending_pair_recovery(&rec1).expect("save rec1");
+
+        // 1. While confirm returns 429, relay_client::run still connects WS using existing credential.
+        assert!(!crate::relay_client::is_definitive_pairing_rejection(
+            reqwest::StatusCode::TOO_MANY_REQUESTS
+        ));
+        let (state_tx, mut state_rx) =
+            tokio::sync::watch::channel(crate::relay_client::RelayConnectionState::Unconfigured);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let dispatcher = crate::tools::ToolDispatcher::new(store.tool_context());
+        let kill_switch = crate::relay_client::KillSwitch::new(false);
+        let client_handle = tokio::spawn(crate::relay_client::run(
+            Arc::clone(&store),
+            dispatcher,
+            kill_switch,
+            state_tx,
+            shutdown_rx,
+        ));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if *state_rx.borrow() == crate::relay_client::RelayConnectionState::Online {
+                    break;
+                }
+                state_rx.changed().await.expect("state");
+            }
+        })
+        .await
+        .expect("WS should reach Online despite 429 on /account/pair/confirm");
+        let _ = shutdown_tx.send(true);
+        let _ = client_handle.await;
+
+        // 2. Stale response for rec1 must NOT overwrite or delete newer rec2.
+        let rec2 = crate::config::PendingPairRecovery {
+            pair_id: "pair-newer-2".to_owned(),
+            device_id: store.config_snapshot().device_id,
+            relay_url: ws_url.clone(),
+            new_token: uuid::Uuid::new_v4().to_string(),
+            prev_token: live_cred.clone(),
+        };
+        store.save_pending_pair_recovery(&rec2).expect("save rec2");
+        assert!(!store
+            .apply_pending_pair_resolution(&rec1, crate::config::PairResolution::Confirm)
+            .expect("stale check"));
+        assert_eq!(store.load_pending_pair_recovery().as_ref(), Some(&rec2));
+        assert_eq!(store.config_snapshot().device_token, live_cred);
+
+        // 3. Disk write failure during Confirm must preserve pending_pair_recovery.json for retry.
+        confirm_status.store(200, Ordering::SeqCst);
+        let cfg_path = paths.config_path();
+        let orig_perms = std::fs::metadata(&cfg_path).unwrap().permissions();
+        let mut ro_perms = orig_perms.clone();
+        ro_perms.set_readonly(true);
+        std::fs::set_permissions(&cfg_path, ro_perms).unwrap();
+
+        let err_outcome = crate::relay_client::reconcile_pending_pair_recovery(&store).await;
+        // Restore original permissions immediately before asserting so tempdir cleanup always succeeds.
+        std::fs::set_permissions(&cfg_path, orig_perms).unwrap();
+
+        assert_eq!(
+            err_outcome,
+            crate::relay_client::RecoveryOutcome::StillPending
+        );
+        assert_eq!(store.load_pending_pair_recovery().as_ref(), Some(&rec2));
+
+        // Once writable again, retry succeeds and clears pending_pair_recovery.json.
+        let ok_outcome = crate::relay_client::reconcile_pending_pair_recovery(&store).await;
+        assert_eq!(ok_outcome, crate::relay_client::RecoveryOutcome::Confirmed);
+        assert!(store.load_pending_pair_recovery().is_none());
+        assert_eq!(store.config_snapshot().device_token, rec2.new_token);
+
+        // 4. If user changes relay_url or clears/replaces token via update_config while pairing is pending,
+        //    an old recovery resolution must NOT overwrite the newer config.
+        let stale_after_cfg_change = crate::config::PendingPairRecovery {
+            pair_id: "pair-cfg-race".to_owned(),
+            device_id: store.config_snapshot().device_id,
+            relay_url: ws_url.clone(),
+            new_token: uuid::Uuid::new_v4().to_string(),
+            prev_token: rec2.new_token.clone(),
+        };
+        store
+            .save_pending_pair_recovery(&stale_after_cfg_change)
+            .expect("save rec");
+        let manual_tok = uuid::Uuid::new_v4().to_string();
+        store
+            .update_config(ConfigUpdate {
+                relay_url: Some("wss://other.relay.example/ws/client".to_owned()),
+                device_token: Some(manual_tok.clone()),
+                ..Default::default()
+            })
+            .expect("update_config");
+        assert!(store.load_pending_pair_recovery().is_none());
+        assert!(!store
+            .apply_pending_pair_resolution(
+                &stale_after_cfg_change,
+                crate::config::PairResolution::Confirm
+            )
+            .expect("must not apply stale resolution"));
+        assert_eq!(store.config_snapshot().device_token, manual_tok);
+    }
+
+    #[tokio::test]
+    async fn pair_callback_rejects_when_relay_changes_after_pair_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let relay_b_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&relay_b_hits);
+
+        let mock_relay_b = Router::new().route(
+            "/account/pair/confirm",
+            post(move || {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                async move { (StatusCode::OK, Json(json!({ "status": "confirmed" }))) }
+            }),
+        );
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr_b = listener_b.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener_b, mock_relay_b).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let tok_keep = uuid::Uuid::new_v4().to_string();
+        state
+            .store
+            .update_config(ConfigUpdate {
+                relay_url: Some("wss://relay-a.example/ws/client".to_owned()),
+                device_token: Some(tok_keep.clone()),
+                ..Default::default()
+            })
+            .expect("init config");
+
+        let app = build_router(state.clone());
+        let start = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start_resp = app.clone().oneshot(start).await.unwrap();
+        let start_json: Value =
+            serde_json::from_slice(&to_bytes(start_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        let pair_state = start_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        // Switch config to Relay B before callback from Relay A arrives.
+        let relay_b_ws = format!("ws://{addr_b}/ws/client");
+        state
+            .store
+            .update_config(ConfigUpdate {
+                relay_url: Some(relay_b_ws.clone()),
+                ..Default::default()
+            })
+            .expect("switch to relay B");
+
+        let cb = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state}&device_token=relay-a-tok&pair_id=pair-a"
+            )))
+            .unwrap();
+        let cb_resp = app.clone().oneshot(cb).await.unwrap();
+        assert_eq!(cb_resp.status(), StatusCode::CONFLICT);
+        assert_eq!(relay_b_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(state.store.config_snapshot().relay_url, relay_b_ws);
+        assert_eq!(state.store.config_snapshot().device_token, tok_keep);
+
+        // Normal flow when config stays on Relay B succeeds and confirms against Relay B.
+        let start2 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start2_resp = app.clone().oneshot(start2).await.unwrap();
+        let start2_json: Value =
+            serde_json::from_slice(&to_bytes(start2_resp.into_body(), 64 * 1024).await.unwrap())
+                .unwrap();
+        let pair_state2 = start2_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        let new_b_tok = uuid::Uuid::new_v4().to_string();
+        let cb2 = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state2}&device_token={new_b_tok}&pair_id=pair-b"
+            )))
+            .unwrap();
+        let cb2_resp = app.oneshot(cb2).await.unwrap();
+        assert_eq!(cb2_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(relay_b_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(state.store.config_snapshot().device_token, new_b_tok);
+    }
+
+    #[tokio::test]
+    async fn relay_client_auto_retries_pending_first_pairing_on_restart_and_connects() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+
+        let mock_app = Router::new()
+            .route(
+                "/account/pair/confirm",
+                post(move || {
+                    let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "error": "temporary 503" })),
+                            )
+                        } else {
+                            (StatusCode::OK, Json(json!({ "status": "confirmed" })))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/ws/client",
+                get(|ws: WebSocketUpgrade| async move {
+                    ws.on_upgrade(|mut socket| async move {
+                        let _ = socket.recv().await;
+                    })
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = crate::paths::AppPaths::from_data_dir(tmp.path().join("data"));
+        let ws_url = format!("ws://{addr}/ws/client");
+        let new_tok = uuid::Uuid::new_v4().to_string();
+        {
+            let init_store = StateStore::load_or_init(paths.clone()).expect("init");
+            init_store
+                .update_config(ConfigUpdate {
+                    relay_url: Some(ws_url.clone()),
+                    clear_token: true,
+                    ..Default::default()
+                })
+                .expect("clear token");
+            init_store
+                .save_pending_pair_recovery(&crate::config::PendingPairRecovery {
+                    pair_id: "pair-first-restart".to_owned(),
+                    device_id: init_store.config_snapshot().device_id,
+                    relay_url: ws_url,
+                    new_token: new_tok.clone(),
+                    prev_token: String::new(),
+                })
+                .expect("save pending");
+        }
+
+        // Simulate fresh Desktop restart from disk with empty device_token + pending recovery.
+        let store = StateStore::load_or_init(paths).expect("reload");
+        assert!(store.config_snapshot().device_token.is_empty());
+        assert!(store.load_pending_pair_recovery().is_some());
+
+        let (state_tx, mut state_rx) =
+            tokio::sync::watch::channel(crate::relay_client::RelayConnectionState::Unconfigured);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let dispatcher = crate::tools::ToolDispatcher::new(store.tool_context());
+        let kill_switch = crate::relay_client::KillSwitch::new(false);
+        let client_handle = tokio::spawn(crate::relay_client::run(
+            Arc::clone(&store),
+            dispatcher,
+            kill_switch,
+            state_tx,
+            shutdown_rx,
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if *state_rx.borrow() == crate::relay_client::RelayConnectionState::Online {
+                    break;
+                }
+                state_rx.changed().await.expect("state");
+            }
+        })
+        .await
+        .expect("relay_client should auto-retry confirm and connect WebSocket");
+
+        let _ = shutdown_tx.send(true);
+        let _ = client_handle.await;
+
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        assert_eq!(store.config_snapshot().device_token, new_tok);
+        assert!(store.load_pending_pair_recovery().is_none());
+    }
+
+    #[tokio::test]
+    async fn pair_callback_rejects_when_token_replaced_or_cleared_on_same_relay() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let confirm_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&confirm_hits);
+
+        let mock_relay = Router::new().route(
+            "/account/pair/confirm",
+            post(move || {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+                async move { (StatusCode::OK, Json(json!({ "status": "confirmed" }))) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, mock_relay).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let tok_initial = uuid::Uuid::new_v4().to_string();
+        state
+            .store
+            .update_config(ConfigUpdate {
+                relay_url: Some(format!("ws://{addr}/ws/client")),
+                device_token: Some(tok_initial),
+                ..Default::default()
+            })
+            .expect("init config");
+        let app = build_router(state.clone());
+
+        // 1. Replace token on the same relay while pairing is pending -> callback rejected with 409.
+        let start1 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start1_json: Value = serde_json::from_slice(
+            &to_bytes(
+                app.clone().oneshot(start1).await.unwrap().into_body(),
+                64 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let pair_state1 = start1_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        let tok_manual = uuid::Uuid::new_v4().to_string();
+        state
+            .store
+            .update_config(ConfigUpdate {
+                device_token: Some(tok_manual.clone()),
+                ..Default::default()
+            })
+            .expect("replace token");
+
+        let cb1 = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state1}&device_token=stale-tok-1&pair_id=pair-1"
+            )))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(cb1).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(confirm_hits.load(Ordering::SeqCst), 0);
+        assert!(state.store.load_pending_pair_recovery().is_none());
+        assert_eq!(state.store.config_snapshot().device_token, tok_manual);
+
+        // 2. Clear token on the same relay while pairing is pending -> legacy callback (no pair_id) also rejected 409.
+        let start2 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start2_json: Value = serde_json::from_slice(
+            &to_bytes(
+                app.clone().oneshot(start2).await.unwrap().into_body(),
+                64 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let pair_state2 = start2_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        state
+            .store
+            .update_config(ConfigUpdate {
+                clear_token: true,
+                ..Default::default()
+            })
+            .expect("clear token");
+
+        let cb2 = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state2}&device_token=stale-legacy-tok"
+            )))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(cb2).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert!(state.store.config_snapshot().device_token.is_empty());
+
+        // 3. Normal flow when config is unchanged succeeds.
+        let start3 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start3_json: Value = serde_json::from_slice(
+            &to_bytes(
+                app.clone().oneshot(start3).await.unwrap().into_body(),
+                64 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let pair_state3 = start3_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        let tok_ok = uuid::Uuid::new_v4().to_string();
+        let cb3 = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state3}&device_token={tok_ok}&pair_id=pair-3"
+            )))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(cb3).await.unwrap().status(),
+            StatusCode::SEE_OTHER
+        );
+        assert_eq!(confirm_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(state.store.config_snapshot().device_token, tok_ok);
+    }
+
+    #[tokio::test]
+    async fn relay_client_retries_confirm_while_ws_online_with_old_token_then_switches_to_new_token(
+    ) {
+        use axum::extract::ws::WebSocketUpgrade;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_clone = Arc::clone(&attempts);
+        let ws_tokens: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ws_tokens_clone = Arc::clone(&ws_tokens);
+
+        let mock_app = Router::new()
+            .route(
+                "/account/pair/confirm",
+                post(move || {
+                    let n = attempts_clone.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            (
+                                StatusCode::SERVICE_UNAVAILABLE,
+                                Json(json!({ "error": "temporary 503" })),
+                            )
+                        } else {
+                            (StatusCode::OK, Json(json!({ "status": "confirmed" })))
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/ws/client",
+                get(
+                    move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| {
+                        let log = Arc::clone(&ws_tokens_clone);
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        log.lock().unwrap().push(auth);
+                        async move {
+                            ws.on_upgrade(|mut socket| async move {
+                                while socket.recv().await.is_some() {}
+                            })
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = crate::paths::AppPaths::from_data_dir(tmp.path().join("data"));
+        let ws_url = format!("ws://{addr}/ws/client");
+        let old_tok = uuid::Uuid::new_v4().to_string();
+        let new_tok = uuid::Uuid::new_v4().to_string();
+        {
+            let init_store = StateStore::load_or_init(paths.clone()).expect("init");
+            init_store
+                .update_config(ConfigUpdate {
+                    relay_url: Some(ws_url.clone()),
+                    device_token: Some(old_tok.clone()),
+                    ..Default::default()
+                })
+                .expect("set old token");
+            init_store
+                .save_pending_pair_recovery(&crate::config::PendingPairRecovery {
+                    pair_id: "pair-re-online".to_owned(),
+                    device_id: init_store.config_snapshot().device_id,
+                    relay_url: ws_url,
+                    new_token: new_tok.clone(),
+                    prev_token: old_tok.clone(),
+                })
+                .expect("save pending");
+        }
+
+        let store = StateStore::load_or_init(paths).expect("reload");
+        let (state_tx, mut state_rx) =
+            tokio::sync::watch::channel(crate::relay_client::RelayConnectionState::Unconfigured);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let dispatcher = crate::tools::ToolDispatcher::new(store.tool_context());
+        let kill_switch = crate::relay_client::KillSwitch::new(false);
+        let client_handle = tokio::spawn(crate::relay_client::run(
+            Arc::clone(&store),
+            dispatcher,
+            kill_switch,
+            state_tx,
+            shutdown_rx,
+        ));
+
+        // 1. Desktop reaches Online using old_tok while confirm 503 kept pending recovery alive.
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                if *state_rx.borrow() == crate::relay_client::RelayConnectionState::Online {
+                    break;
+                }
+                state_rx.changed().await.expect("state");
+            }
+        })
+        .await
+        .expect("must connect WS with old_tok");
+
+        // 2. While WS is Online, reconciler retries confirm, succeeds, persists new_tok,
+        //    clears recovery, and triggers reconnect with new_tok.
+        let expected_new_auth = format!("Bearer {new_tok}");
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if ws_tokens
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == &expected_new_auth)
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("WS must reconnect with new_tok after background confirm succeeds");
+
+        let _ = shutdown_tx.send(true);
+        let _ = client_handle.await;
+
+        assert!(attempts.load(Ordering::SeqCst) >= 2);
+        assert_eq!(store.config_snapshot().device_token, new_tok);
+        assert!(store.load_pending_pair_recovery().is_none());
+        let seen = ws_tokens.lock().unwrap();
+        assert!(seen.iter().any(|a| a == &format!("Bearer {old_tok}")));
+        assert!(seen.iter().any(|a| a == &expected_new_auth));
+    }
+
+    #[tokio::test]
+    async fn kill_switch_cancels_inflight_confirm_and_resumes_when_re_enabled() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let confirm_count = Arc::new(AtomicUsize::new(0));
+        let confirm_count_clone = Arc::clone(&confirm_count);
+
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let arrived_tx = Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+        let ws_tokens: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ws_tokens_clone = Arc::clone(&ws_tokens);
+
+        let mock_app = Router::new()
+            .route(
+                "/account/pair/confirm",
+                post(move || {
+                    let n = confirm_count_clone.fetch_add(1, Ordering::SeqCst);
+                    let arrived = Arc::clone(&arrived_tx);
+                    let release = Arc::clone(&release_rx);
+                    async move {
+                        if n == 0 {
+                            if let Some(tx) = arrived.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            (StatusCode::OK, Json(json!({ "status": "confirmed" })))
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "status": "already_confirmed" })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/ws/client",
+                get(
+                    move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| {
+                        let log = Arc::clone(&ws_tokens_clone);
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        log.lock().unwrap().push(auth);
+                        async move {
+                            ws.on_upgrade(|mut socket| async move {
+                                while socket.recv().await.is_some() {}
+                            })
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = crate::paths::AppPaths::from_data_dir(tmp.path().join("data"));
+        let ws_url = format!("ws://{addr}/ws/client");
+        let old_tok = uuid::Uuid::new_v4().to_string();
+        let new_tok = uuid::Uuid::new_v4().to_string();
+        {
+            let init_store = StateStore::load_or_init(paths.clone()).expect("init");
+            init_store
+                .update_config(ConfigUpdate {
+                    relay_url: Some(ws_url.clone()),
+                    device_token: Some(old_tok.clone()),
+                    ..Default::default()
+                })
+                .expect("set old token");
+            init_store
+                .save_pending_pair_recovery(&crate::config::PendingPairRecovery {
+                    pair_id: "pair-kill-cancel".to_owned(),
+                    device_id: init_store.config_snapshot().device_id,
+                    relay_url: ws_url,
+                    new_token: new_tok.clone(),
+                    prev_token: old_tok.clone(),
+                })
+                .expect("save pending");
+        }
+
+        let store = StateStore::load_or_init(paths).expect("reload");
+        let (state_tx, mut state_rx) =
+            tokio::sync::watch::channel(crate::relay_client::RelayConnectionState::Unconfigured);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let dispatcher = crate::tools::ToolDispatcher::new(store.tool_context());
+        let kill_switch = crate::relay_client::KillSwitch::new(false);
+        let client_handle = tokio::spawn(crate::relay_client::run(
+            Arc::clone(&store),
+            dispatcher,
+            kill_switch.clone(),
+            state_tx,
+            shutdown_rx,
+        ));
+
+        // 1. Wait for confirm request to arrive at mock relay, then enable Kill Switch immediately.
+        tokio::time::timeout(std::time::Duration::from_secs(3), arrived_rx)
+            .await
+            .expect("confirm request should reach mock relay")
+            .expect("arrived");
+
+        let started_kill = std::time::Instant::now();
+        kill_switch.set_killed(true);
+
+        // Task must transition to Killed well before the 8s HTTP timeout.
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                if *state_rx.borrow() == crate::relay_client::RelayConnectionState::Killed {
+                    break;
+                }
+                state_rx.changed().await.expect("state");
+            }
+        })
+        .await
+        .expect("Kill Switch should cancel in-flight confirm immediately");
+        assert!(started_kill.elapsed() < std::time::Duration::from_secs(2));
+
+        // Release the held late HTTP response; local token and recovery record must stay untouched.
+        let _ = release_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(store.config_snapshot().device_token, old_tok);
+        assert!(store.load_pending_pair_recovery().is_some());
+
+        // 2. Disable Kill Switch: relay returns `already_confirmed`, Desktop saves new_tok,
+        //    clears recovery, and connects WS using new_tok.
+        kill_switch.set_killed(false);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if *state_rx.borrow() == crate::relay_client::RelayConnectionState::Online
+                    && ws_tokens
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|a| a == &format!("Bearer {new_tok}"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("Desktop should resume, confirm already_confirmed, and connect WS with new_tok");
+
+        let _ = shutdown_tx.send(true);
+        let _ = client_handle.await;
+
+        assert!(confirm_count.load(Ordering::SeqCst) >= 2);
+        assert_eq!(store.config_snapshot().device_token, new_tok);
+        assert!(store.load_pending_pair_recovery().is_none());
+    }
+
+    #[tokio::test]
+    async fn pair_callback_cancels_inflight_confirm_on_kill_switch_and_recovers_after_resume() {
+        use axum::extract::ws::WebSocketUpgrade;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let confirm_count = Arc::new(AtomicUsize::new(0));
+        let confirm_count_clone = Arc::clone(&confirm_count);
+
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let arrived_tx = Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+        let ws_tokens: Arc<std::sync::Mutex<Vec<String>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ws_tokens_clone = Arc::clone(&ws_tokens);
+
+        let mock_app = Router::new()
+            .route(
+                "/account/pair/confirm",
+                post(move || {
+                    let n = confirm_count_clone.fetch_add(1, Ordering::SeqCst);
+                    let arrived = Arc::clone(&arrived_tx);
+                    let release = Arc::clone(&release_rx);
+                    async move {
+                        if n == 0 {
+                            if let Some(tx) = arrived.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                            (StatusCode::OK, Json(json!({ "status": "confirmed" })))
+                        } else {
+                            (
+                                StatusCode::OK,
+                                Json(json!({ "status": "already_confirmed" })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/ws/client",
+                get(
+                    move |headers: axum::http::HeaderMap, ws: WebSocketUpgrade| {
+                        let log = Arc::clone(&ws_tokens_clone);
+                        let auth = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        log.lock().unwrap().push(auth);
+                        async move {
+                            ws.on_upgrade(|mut socket| async move {
+                                while socket.recv().await.is_some() {}
+                            })
+                        }
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, mock_app).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let ws_url = format!("ws://{addr}/ws/client");
+        let old_tok = uuid::Uuid::new_v4().to_string();
+        let new_tok = uuid::Uuid::new_v4().to_string();
+        state
+            .store
+            .update_config(ConfigUpdate {
+                relay_url: Some(ws_url),
+                device_token: Some(old_tok.clone()),
+                ..Default::default()
+            })
+            .expect("set old token");
+
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (state_tx, _state_rx) =
+            tokio::sync::watch::channel(crate::relay_client::RelayConnectionState::Unconfigured);
+        let state = state.with_shutdown_tx(shutdown_tx.clone());
+        let dispatcher = crate::tools::ToolDispatcher::new(state.store.tool_context());
+        let client_handle = tokio::spawn(crate::relay_client::run(
+            Arc::clone(&state.store),
+            dispatcher,
+            state.kill_switch.clone(),
+            state_tx,
+            shutdown_rx,
+        ));
+
+        let app = build_router(state.clone());
+        let start = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start_json: Value = serde_json::from_slice(
+            &to_bytes(
+                app.clone().oneshot(start).await.unwrap().into_body(),
+                64 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let pair_state = start_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        let cb_req = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={pair_state}&device_token={new_tok}&pair_id=pair-cb-kill"
+            )))
+            .unwrap();
+        let cb_task = tokio::spawn(async move { app.oneshot(cb_req).await.unwrap() });
+
+        // 1. Wait for /pair/callback's confirm request to reach mock relay, then enable Kill Switch.
+        tokio::time::timeout(std::time::Duration::from_secs(3), arrived_rx)
+            .await
+            .expect("callback confirm should reach mock relay")
+            .expect("arrived");
+
+        let started_kill = std::time::Instant::now();
+        state.kill_switch.set_killed(true);
+
+        let cb_resp = tokio::time::timeout(std::time::Duration::from_secs(2), cb_task)
+            .await
+            .expect("callback must finish before 8s HTTP timeout")
+            .expect("cb join");
+        assert!(started_kill.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(cb_resp.status(), StatusCode::ACCEPTED);
+
+        // Release late HTTP response; local token must remain old_tok, recovery intact, no extra confirm from callback.
+        let _ = release_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(confirm_count.load(Ordering::SeqCst), 1);
+        assert_eq!(state.store.config_snapshot().device_token, old_tok);
+        assert!(state.store.load_pending_pair_recovery().is_some());
+
+        // 2. Disable Kill Switch: relay_client resumes, confirms already_confirmed, saves new_tok,
+        //    clears recovery, and reconnects WS with new_tok.
+        state.kill_switch.set_killed(false);
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if ws_tokens
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a == &format!("Bearer {new_tok}"))
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("Desktop should confirm already_confirmed and reconnect WS with new_tok");
+
+        let _ = shutdown_tx.send(true);
+        let _ = client_handle.await;
+
+        assert!(confirm_count.load(Ordering::SeqCst) >= 2);
+        assert_eq!(state.store.config_snapshot().device_token, new_tok);
+        assert!(state.store.load_pending_pair_recovery().is_none());
+    }
+
+    #[tokio::test]
+    async fn pair_callback_cancels_old_confirm_immediately_when_newer_pairing_stages() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let a_hits = Arc::new(AtomicUsize::new(0));
+        let b_hits = Arc::new(AtomicUsize::new(0));
+        let a_hits_clone = Arc::clone(&a_hits);
+        let b_hits_clone = Arc::clone(&b_hits);
+
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let arrived_tx = Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let release_rx = Arc::new(tokio::sync::Mutex::new(Some(release_rx)));
+
+        let mock_relay = Router::new().route(
+            "/account/pair/confirm",
+            post(move |Json(body): Json<Value>| {
+                let a_cnt = Arc::clone(&a_hits_clone);
+                let b_cnt = Arc::clone(&b_hits_clone);
+                let arrived = Arc::clone(&arrived_tx);
+                let release = Arc::clone(&release_rx);
+                async move {
+                    let pid = body["pair_id"].as_str().unwrap_or("");
+                    if pid == "pair-A" {
+                        let n = a_cnt.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            if let Some(tx) = arrived.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            if let Some(rx) = release.lock().await.take() {
+                                let _ = rx.await;
+                            }
+                        }
+                        (StatusCode::OK, Json(json!({ "status": "confirmed" })))
+                    } else {
+                        b_cnt.fetch_add(1, Ordering::SeqCst);
+                        (StatusCode::OK, Json(json!({ "status": "confirmed" })))
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            axum::serve(listener, mock_relay).await.expect("serve");
+        });
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let old_tok = uuid::Uuid::new_v4().to_string();
+        let tok_a = uuid::Uuid::new_v4().to_string();
+        let tok_b = uuid::Uuid::new_v4().to_string();
+        state
+            .store
+            .update_config(ConfigUpdate {
+                relay_url: Some(format!("ws://{addr}/ws/client")),
+                device_token: Some(old_tok.clone()),
+                ..Default::default()
+            })
+            .expect("init config");
+
+        let app = build_router(state.clone());
+
+        // Start pairing A and send callback A.
+        let start_a = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start_a_json: Value = serde_json::from_slice(
+            &to_bytes(
+                app.clone().oneshot(start_a).await.unwrap().into_body(),
+                64 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let state_a = start_a_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        let cb_a_req = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={state_a}&device_token={tok_a}&pair_id=pair-A"
+            )))
+            .unwrap();
+        let app_a = app.clone();
+        let cb_a_task = tokio::spawn(async move { app_a.oneshot(cb_a_req).await.unwrap() });
+
+        // Wait until A's confirm request is in-flight at mock relay.
+        tokio::time::timeout(std::time::Duration::from_secs(3), arrived_rx)
+            .await
+            .expect("pair-A confirm should reach mock relay")
+            .expect("arrived");
+
+        // Stage newer pairing B while A is still waiting for HTTP response.
+        let start_b = Request::builder()
+            .method(Method::POST)
+            .uri("/api/pair/start")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .unwrap();
+        let start_b_json: Value = serde_json::from_slice(
+            &to_bytes(
+                app.clone().oneshot(start_b).await.unwrap().into_body(),
+                64 * 1024,
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        let state_b = start_b_json["url"]
+            .as_str()
+            .unwrap()
+            .split("state=")
+            .nth(1)
+            .unwrap()
+            .to_owned();
+
+        let rec_b = crate::config::PendingPairRecovery {
+            pair_id: "pair-B".to_owned(),
+            device_id: state.store.config_snapshot().device_id,
+            relay_url: format!("ws://{addr}/ws/client"),
+            new_token: tok_b.clone(),
+            prev_token: old_tok.clone(),
+        };
+        state
+            .store
+            .save_pending_pair_recovery(&rec_b)
+            .expect("save rec_b");
+
+        // A must finish within 2s (before release_tx is sent).
+        let cb_a_resp = tokio::time::timeout(std::time::Duration::from_secs(2), cb_a_task)
+            .await
+            .expect("callback A must cancel immediately when B is staged")
+            .expect("join A");
+        assert_eq!(cb_a_resp.status(), StatusCode::ACCEPTED);
+
+        // Release A's late response; A must not retry, must not save tok_a, and must not delete rec_b.
+        let _ = release_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert_eq!(a_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(state.store.config_snapshot().device_token, old_tok);
+        assert_eq!(
+            state.store.load_pending_pair_recovery().as_ref(),
+            Some(&rec_b)
+        );
+
+        // Now B completes callback and confirms -> Desktop saves tok_b.
+        let cb_b_req = Request::builder()
+            .method(Method::POST)
+            .uri("/pair/callback")
+            .header(HOST, "127.0.0.1:18099")
+            .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .body(Body::from(format!(
+                "state={state_b}&device_token={tok_b}&pair_id=pair-B"
+            )))
+            .unwrap();
+        let cb_b_resp = app.oneshot(cb_b_req).await.unwrap();
+        assert_eq!(cb_b_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(b_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(state.store.config_snapshot().device_token, tok_b);
+        assert!(state.store.load_pending_pair_recovery().is_none());
     }
 }

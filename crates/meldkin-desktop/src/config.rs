@@ -13,7 +13,7 @@ use uuid::Uuid;
 use crate::paths::{AppPaths, PathError};
 use crate::security::atomic_io::write_file_atomic;
 use crate::security::path_guard::{PathGuard, PathGuardError, RootEntry};
-use crate::tools::skill_tools::{load_skills, LoadedSkill};
+use crate::tools::skill_tools::{load_skills_for_app, LoadedSkill};
 use crate::tools::ToolContext;
 
 /// Default WebSocket relay endpoint.
@@ -204,6 +204,32 @@ pub struct StateStore {
     tool_ctx: Arc<ToolContext>,
     config_tx: watch::Sender<u64>,
     status_tx: watch::Sender<u64>,
+    pair_recovery_tx: watch::Sender<u64>,
+    token_epoch: std::sync::atomic::AtomicU64,
+    pair_recovery_lock: std::sync::Mutex<()>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairResolution {
+    Confirm,
+    Rollback,
+    Revoke,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StageCallbackOutcome {
+    ConfigChanged,
+    LegacyCommitted,
+    Staged(PendingPairRecovery),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PendingPairRecovery {
+    pub pair_id: String,
+    pub device_id: String,
+    pub relay_url: String,
+    pub new_token: String,
+    pub prev_token: String,
 }
 
 fn protected_paths_for(paths: &AppPaths) -> Vec<PathBuf> {
@@ -217,6 +243,7 @@ fn protected_paths_for(paths: &AppPaths) -> Vec<PathBuf> {
         paths.audit_log_path(),
         paths.skill_packs_dir(),
         paths.skill_packs_manifest_path(),
+        paths.pending_pair_recovery_path(),
     ]
 }
 
@@ -271,12 +298,13 @@ impl StateStore {
             None
         };
         let eff_dirs = effective_skill_dirs(&paths, &config.skill_catalog_dirs);
-        let loaded_skills = load_skills(&eff_dirs, overrides);
+        let loaded_skills = load_skills_for_app(&paths, &eff_dirs, overrides);
 
         let tool_ctx = Arc::new(ToolContext::new(paths.clone(), guard, loaded_skills));
         tool_ctx.set_smart_skill_enabled(config.smart_skill_enabled);
         let (config_tx, _) = watch::channel(0_u64);
         let (status_tx, _) = watch::channel(0_u64);
+        let (pair_recovery_tx, _) = watch::channel(0_u64);
 
         Ok(Arc::new(Self {
             paths,
@@ -286,11 +314,18 @@ impl StateStore {
             tool_ctx,
             config_tx,
             status_tx,
+            pair_recovery_tx,
+            token_epoch: std::sync::atomic::AtomicU64::new(0),
+            pair_recovery_lock: std::sync::Mutex::new(()),
         }))
     }
 
     pub fn paths(&self) -> &AppPaths {
         &self.paths
+    }
+
+    pub fn token_epoch(&self) -> u64 {
+        self.token_epoch.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn tool_context(&self) -> Arc<ToolContext> {
@@ -303,6 +338,15 @@ impl StateStore {
 
     pub fn subscribe_status(&self) -> watch::Receiver<u64> {
         self.status_tx.subscribe()
+    }
+
+    pub fn subscribe_pair_recovery(&self) -> watch::Receiver<u64> {
+        self.pair_recovery_tx.subscribe()
+    }
+
+    fn notify_pair_recovery_changed(&self) {
+        let next = self.pair_recovery_tx.borrow().wrapping_add(1);
+        let _ = self.pair_recovery_tx.send(next);
     }
 
     pub fn config_snapshot(&self) -> DesktopConfig {
@@ -319,8 +363,13 @@ impl StateStore {
     /// Updates `config.json` atomically, preserving existing `device_token` unless
     /// a non-empty token is supplied or `clear_token` is `true`.
     pub fn update_config(&self, update: ConfigUpdate) -> Result<DesktopConfigView, ConfigError> {
+        let _recovery_guard = self
+            .pair_recovery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut next = self.config_snapshot();
         let mut catalog_changed = false;
+        let mut invalidate_pairing = false;
 
         if let Some(url) = update.relay_url {
             let trimmed = url.trim().to_owned();
@@ -330,6 +379,9 @@ impl StateStore {
                 return Err(ConfigError::Invalid(
                     "relay_url must start with ws:// or wss://".to_owned(),
                 ));
+            }
+            if trimmed != next.relay_url {
+                invalidate_pairing = true;
             }
             next.relay_url = trimmed;
         }
@@ -346,9 +398,15 @@ impl StateStore {
 
         if update.clear_token {
             next.device_token.clear();
+            invalidate_pairing = true;
+            self.token_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         } else if let Some(token) = update.device_token {
             let trimmed = token.trim();
             if !trimmed.is_empty() {
+                invalidate_pairing = true;
+                self.token_epoch
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 next.device_token = trimmed.to_owned();
             }
         }
@@ -370,6 +428,13 @@ impl StateStore {
             *guard = next.clone();
         }
 
+        if invalidate_pairing {
+            let path = self.paths.pending_pair_recovery_path();
+            if path.exists() && fs::remove_file(path).is_ok() {
+                self.notify_pair_recovery_changed();
+            }
+        }
+
         if catalog_changed {
             self.reload_skills_from_state(&next.skill_catalog_dirs);
             self.bump_status();
@@ -379,6 +444,175 @@ impl StateStore {
         let _ = self.config_tx.send(next_ver);
 
         Ok(next.to_view())
+    }
+
+    /// Atomically persists `device_token` to `config.json` without notifying `relay_client` yet,
+    /// returning the previous token so callers can roll back if two-phase relay confirmation fails.
+    pub fn persist_device_token_silent(&self, token: &str) -> Result<String, ConfigError> {
+        let mut next = self.config_snapshot();
+        let prev = next.device_token.clone();
+        next.device_token = token.trim().to_owned();
+        save_json_atomic(&self.paths.config_path(), &next)?;
+        {
+            let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
+            *guard = next;
+        }
+        self.token_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(prev)
+    }
+
+    /// Atomically verifies under `pair_recovery_lock` that `relay_url`, `device_id`, `device_token`,
+    /// and `token_epoch` have not changed since `/api/pair/start`, then either commits a legacy
+    /// callback token or persists `pending_pair_recovery.json`.
+    pub fn stage_pair_callback(
+        &self,
+        expected_relay_url: &str,
+        expected_device_id: &str,
+        expected_prev_token: &str,
+        expected_token_epoch: u64,
+        pair_id: &str,
+        new_token: &str,
+    ) -> Result<StageCallbackOutcome, ConfigError> {
+        let _guard = self
+            .pair_recovery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let cur_cfg = self.config_snapshot();
+        if cur_cfg.relay_url != expected_relay_url
+            || cur_cfg.device_id != expected_device_id
+            || cur_cfg.device_token != expected_prev_token
+            || self.token_epoch() != expected_token_epoch
+        {
+            return Ok(StageCallbackOutcome::ConfigChanged);
+        }
+
+        if pair_id.is_empty() {
+            self.persist_device_token_silent(new_token)?;
+            self.notify_config_changed();
+            return Ok(StageCallbackOutcome::LegacyCommitted);
+        }
+
+        let rec = PendingPairRecovery {
+            pair_id: pair_id.to_owned(),
+            device_id: cur_cfg.device_id,
+            relay_url: cur_cfg.relay_url,
+            new_token: new_token.to_owned(),
+            prev_token: expected_prev_token.to_owned(),
+        };
+        save_json_atomic(&self.paths.pending_pair_recovery_path(), &rec)?;
+        self.notify_pair_recovery_changed();
+        Ok(StageCallbackOutcome::Staged(rec))
+    }
+
+    /// Notifies `relay_client` that `config.json` has been committed.
+    pub fn notify_config_changed(&self) {
+        let next_ver = self.config_tx.borrow().wrapping_add(1);
+        let _ = self.config_tx.send(next_ver);
+    }
+
+    /// Persists a pending pairing recovery record atomically so restarts/timeouts can reconcile safely.
+    pub fn save_pending_pair_recovery(&self, rec: &PendingPairRecovery) -> Result<(), ConfigError> {
+        let _guard = self
+            .pair_recovery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        save_json_atomic(&self.paths.pending_pair_recovery_path(), rec)?;
+        self.notify_pair_recovery_changed();
+        Ok(())
+    }
+
+    /// Loads any pending pairing recovery record from `DATA_DIR`.
+    pub fn load_pending_pair_recovery(&self) -> Option<PendingPairRecovery> {
+        let _guard = self
+            .pair_recovery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.load_pending_pair_recovery_unlocked()
+    }
+
+    fn load_pending_pair_recovery_unlocked(&self) -> Option<PendingPairRecovery> {
+        let path = self.paths.pending_pair_recovery_path();
+        if !path.is_file() {
+            return None;
+        }
+        let raw = fs::read_to_string(&path).ok()?;
+        serde_json::from_str::<PendingPairRecovery>(&raw).ok()
+    }
+
+    /// Atomically verifies `expected` is still the active pending pairing, persists the resolved
+    /// `config.json` token, and only deletes `pending_pair_recovery.json` after config persistence succeeds.
+    /// Returns `Ok(false)` if a newer pairing superseded `expected` (leaving state untouched).
+    pub fn apply_pending_pair_resolution(
+        &self,
+        expected: &PendingPairRecovery,
+        resolution: PairResolution,
+    ) -> Result<bool, ConfigError> {
+        let _guard = self
+            .pair_recovery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(current) = self.load_pending_pair_recovery_unlocked() else {
+            return Ok(false);
+        };
+        if &current != expected {
+            return Ok(false);
+        }
+
+        let cur_cfg = self.config_snapshot();
+        if cur_cfg.device_id != expected.device_id
+            || cur_cfg.relay_url != expected.relay_url
+            || cur_cfg.device_token != expected.prev_token
+        {
+            // Config was modified (relay_url changed, token cleared/replaced) while pairing was pending.
+            let path = self.paths.pending_pair_recovery_path();
+            if path.exists() {
+                let _ = fs::remove_file(path);
+            }
+            return Ok(false);
+        }
+
+        let mut notify = false;
+        match resolution {
+            PairResolution::Confirm => {
+                self.persist_device_token_silent(&expected.new_token)?;
+                notify = true;
+            }
+            PairResolution::Rollback => {
+                if self.config_snapshot().device_token != expected.prev_token {
+                    self.persist_device_token_silent(&expected.prev_token)?;
+                    notify = true;
+                }
+            }
+            PairResolution::Revoke => {
+                if !self.config_snapshot().device_token.is_empty() {
+                    self.persist_device_token_silent("")?;
+                    notify = true;
+                }
+            }
+        }
+
+        // Only remove the recovery file after `persist_device_token_silent` succeeded.
+        let path = self.paths.pending_pair_recovery_path();
+        if path.exists() {
+            fs::remove_file(&path)?;
+            self.notify_pair_recovery_changed();
+        }
+        if notify {
+            self.notify_config_changed();
+        }
+        Ok(true)
+    }
+
+    /// Removes any pending pairing recovery record from `DATA_DIR`.
+    pub fn clear_pending_pair_recovery(&self) {
+        let _guard = self
+            .pair_recovery_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if fs::remove_file(self.paths.pending_pair_recovery_path()).is_ok() {
+            self.notify_pair_recovery_changed();
+        }
     }
 
     pub fn list_roots(&self) -> Vec<RootEntry> {
@@ -500,7 +734,7 @@ impl StateStore {
         save_json_atomic(&self.paths.skills_state_path(), &new_state)?;
 
         let dirs = effective_skill_dirs(&self.paths, &self.config_snapshot().skill_catalog_dirs);
-        let reloaded = load_skills(&dirs, Some(&new_state.enabled_skill_ids));
+        let reloaded = load_skills_for_app(&self.paths, &dirs, Some(&new_state.enabled_skill_ids));
         self.tool_ctx.reload_skills(reloaded.clone());
         self.bump_status();
 
@@ -522,7 +756,7 @@ impl StateStore {
             None
         };
         let eff_dirs = effective_skill_dirs(&self.paths, dirs);
-        let reloaded = load_skills(&eff_dirs, overrides);
+        let reloaded = load_skills_for_app(&self.paths, &eff_dirs, overrides);
         self.tool_ctx.reload_skills(reloaded);
     }
 
@@ -668,7 +902,7 @@ mod tests {
             repo_catalog.display()
         );
 
-        let loaded = load_skills(&[repo_catalog], None);
+        let loaded = crate::tools::skill_tools::load_skills(&[repo_catalog], None);
         assert_eq!(
             loaded.len(),
             65,
