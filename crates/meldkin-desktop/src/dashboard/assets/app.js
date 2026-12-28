@@ -911,19 +911,124 @@
     }
   }
 
+  const CURATED_SKILL_PACKS = [
+    {
+      owner: 'sickn33',
+      repo: 'agentic-awesome-skills',
+      name: 'Agentic Awesome Skills',
+      description: 'Community collection of specialized agentic engineering skills.',
+      url: 'https://github.com/sickn33/agentic-awesome-skills',
+    },
+    {
+      owner: 'anthropics',
+      repo: 'skills',
+      name: 'Anthropic Official Skills',
+      description: 'Official reference repository for Agent Skills.',
+      url: 'https://github.com/anthropics/skills',
+    },
+    {
+      owner: 'solo-code-com',
+      repo: 'Solo-Code-Harness',
+      name: 'Solo-Code / Antigravity Core Skills',
+      description: 'Core orchestration, code review, git workflow, and safety protocols.',
+      url: 'https://github.com/solo-code-com/Solo-Code-Harness',
+    },
+  ];
+
+  async function importSkillPackUrl(repoUrl, triggerBtn, onSuccess) {
+    if (!repoUrl) return;
+    if (triggerBtn) triggerBtn.disabled = true;
+    showToast('Importing & deduplicating GitHub skill pack...');
+    try {
+      const res = await api('/api/skills/packs', {
+        method: 'POST',
+        body: JSON.stringify({ repo_url: repoUrl }),
+      });
+      if (onSuccess) onSuccess();
+      await Promise.all([loadSkillPacks(), loadSkills()]);
+      const p = res.pack || {};
+      showToast(`Imported ${p.skill_count || 0} skills (${p.deduped_count || 0} duplicates skipped)`);
+    } catch (err) {
+      showToast(err.message, true);
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  async function removeSkillPack(pack) {
+    try {
+      await api(`/api/skills/packs/${encodeURIComponent(pack.id)}`, { method: 'DELETE' });
+      await Promise.all([loadSkillPacks(), loadSkills()]);
+      showToast(`Removed pack ${pack.owner}/${pack.repo}`);
+    } catch (err) {
+      showToast(err.message, true);
+    }
+  }
+
+  function renderCuratedSkillPacks(importedPacks) {
+    const container = document.getElementById('curated-skill-packs');
+    if (!container) return;
+    container.replaceChildren();
+
+    for (const item of CURATED_SKILL_PACKS) {
+      const existing = importedPacks.find(
+        (p) =>
+          (p.owner || '').toLowerCase() === item.owner.toLowerCase() &&
+          (p.repo || '').toLowerCase() === item.repo.toLowerCase(),
+      );
+
+      const row = document.createElement('div');
+      row.className = 'root-item';
+
+      const info = document.createElement('div');
+      const title = document.createElement('strong');
+      title.textContent = item.name;
+      const meta = document.createElement('div');
+      meta.className = 'muted';
+      meta.textContent = `${item.url} — ${item.description}`;
+      info.append(title, meta);
+
+      const actions = document.createElement('div');
+      actions.className = 'actions';
+      if (existing) {
+        const badge = document.createElement('span');
+        badge.className = 'pill ok';
+        badge.textContent = 'Imported';
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn danger';
+        delBtn.textContent = 'Remove';
+        delBtn.addEventListener('click', () => removeSkillPack(existing));
+        actions.append(badge, delBtn);
+      } else {
+        const impBtn = document.createElement('button');
+        impBtn.type = 'button';
+        impBtn.className = 'btn secondary';
+        impBtn.textContent = 'Import';
+        impBtn.addEventListener('click', () => importSkillPackUrl(item.url, impBtn));
+        actions.append(impBtn);
+      }
+
+      row.append(info, actions);
+      container.appendChild(row);
+    }
+  }
+
   async function loadSkillPacks() {
     const data = await api('/api/skills/packs');
     const toggle = document.getElementById('smart-skill-toggle');
     if (toggle) toggle.checked = Boolean(data.smart_skill_enabled);
 
+    const packs = data.packs || [];
+    renderCuratedSkillPacks(packs);
+
     const list = document.getElementById('skill-packs-list');
     if (!list) return;
     list.replaceChildren();
-    const packs = data.packs || [];
     if (packs.length === 0) {
       const empty = document.createElement('p');
       empty.className = 'muted';
-      empty.textContent = 'No GitHub skill packs imported yet. Paste a GitHub repo URL above to index skills on demand.';
+      empty.textContent = 'No GitHub skill packs imported yet. Click Import on a suggested pack above or paste a GitHub repo URL.';
       list.appendChild(empty);
       return;
     }
@@ -944,15 +1049,7 @@
       delBtn.type = 'button';
       delBtn.className = 'btn danger';
       delBtn.textContent = 'Remove';
-      delBtn.addEventListener('click', async () => {
-        try {
-          await api(`/api/skills/packs/${encodeURIComponent(p.id)}`, { method: 'DELETE' });
-          await Promise.all([loadSkillPacks(), loadSkills()]);
-          showToast(`Removed pack ${p.owner}/${p.repo}`);
-        } catch (err) {
-          showToast(err.message, true);
-        }
-      });
+      delBtn.addEventListener('click', () => removeSkillPack(p));
 
       row.append(info, delBtn);
       list.appendChild(row);
@@ -971,32 +1068,13 @@
     }
   });
 
-  document.getElementById('preset-aas-btn').addEventListener('click', () => {
-    document.getElementById('skill-pack-url').value = 'https://github.com/sickn33/agentic-awesome-skills';
-  });
-
   document.getElementById('skill-pack-form').addEventListener('submit', async (ev) => {
     ev.preventDefault();
     const input = document.getElementById('skill-pack-url');
     const btn = document.getElementById('import-pack-btn');
-    const repoUrl = input.value.trim();
-    if (!repoUrl) return;
-    btn.disabled = true;
-    showToast('Importing & deduplicating GitHub skill pack...');
-    try {
-      const res = await api('/api/skills/packs', {
-        method: 'POST',
-        body: JSON.stringify({ repo_url: repoUrl }),
-      });
+    await importSkillPackUrl(input.value.trim(), btn, () => {
       input.value = '';
-      await Promise.all([loadSkillPacks(), loadSkills()]);
-      const p = res.pack || {};
-      showToast(`Imported ${p.skill_count || 0} skills (${p.deduped_count || 0} duplicates skipped)`);
-    } catch (err) {
-      showToast(err.message, true);
-    } finally {
-      btn.disabled = false;
-    }
+    });
   });
 
   document.getElementById('check-update-btn').addEventListener('click', () => {
