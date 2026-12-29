@@ -54,16 +54,25 @@
     activateTab('activity');
   });
 
+  let currentGuideKind = 'gemini';
+
+  function guideText(kind) {
+    return window.MeldkinI18n ? window.MeldkinI18n.t('guide_' + kind) : (GUIDES[kind] || GUIDES.gemini);
+  }
+
   function renderGuide(kind) {
+    currentGuideKind = kind;
     document.querySelectorAll('.mini-tab').forEach((b) => {
       b.classList.toggle('active', b.dataset.guide === kind);
     });
-    document.getElementById('guide-body').textContent = GUIDES[kind] || GUIDES.gemini;
+    document.getElementById('guide-body').textContent = guideText(kind);
   }
 
   document.querySelectorAll('.mini-tab').forEach((btn) => {
     btn.addEventListener('click', () => renderGuide(btn.dataset.guide));
   });
+
+  document.addEventListener('meldkin:lang-changed', () => renderGuide(currentGuideKind));
 
   function statusPillClass(status) {
     const lower = String(status || '').toLowerCase();
