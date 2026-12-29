@@ -9,7 +9,7 @@ pub mod skill_tools;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use meldkin_protocol::jsonrpc::{
@@ -41,6 +41,45 @@ pub const MAX_TOOL_TIMEOUT_MS: u64 = 18_000;
 /// Minimum tool execution budget (1 second).
 pub const MIN_TOOL_TIMEOUT_MS: u64 = 1_000;
 const TRUNCATION_NOTICE: &str = "\n... [TRUNCATED: response exceeded 150 KB limit]";
+const ICON_PNG_BYTES: &[u8] = include_bytes!("../../../meldkin-tauri/icons/icon.png");
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let chunks = bytes.chunks_exact(3);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push_str("==");
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+fn server_icon_data_uri() -> &'static str {
+    static DATA_URI: OnceLock<String> = OnceLock::new();
+    DATA_URI
+        .get_or_init(|| format!("data:image/png;base64,{}", encode_base64(ICON_PNG_BYTES)))
+        .as_str()
+}
 
 /// Errors returned by individual tool implementations.
 #[derive(Debug, Error)]
@@ -224,7 +263,7 @@ impl ToolDispatcher {
                         "name": "meldkin-desktop",
                         "version": env!("CARGO_PKG_VERSION"),
                         "icons": [{
-                            "src": "https://mcp.meldkin.com/icon.png",
+                            "src": server_icon_data_uri(),
                             "mimeType": "image/png",
                             "sizes": ["256x256"]
                         }],
@@ -830,5 +869,35 @@ mod tests {
         .expect("guard2");
         ctx.reload_roots(guard2);
         assert_eq!(ctx.roots_and_skills_counts(), (2, 0));
+    }
+
+    #[test]
+    fn base64_encoding_matches_rfc_4648_vectors() {
+        assert_eq!(encode_base64(b""), "");
+        assert_eq!(encode_base64(b"f"), "Zg==");
+        assert_eq!(encode_base64(b"fo"), "Zm8=");
+        assert_eq!(encode_base64(b"foo"), "Zm9v");
+        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[tokio::test]
+    async fn initialize_returns_inline_png_data_uri() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_data_dir(dir.path().join("data"));
+        let guard = PathGuard::new(vec![]).expect("guard");
+        let ctx = Arc::new(ToolContext::new(paths, guard, vec![]));
+        let dispatcher = ToolDispatcher::new(ctx);
+
+        let req = JsonRpcRequest::new(JsonRpcId::Number(1), "initialize", None);
+        let resp = dispatcher
+            .dispatch_jsonrpc(SCOPE_READ, 10_000, None, req)
+            .await
+            .expect("response");
+        let result = resp.result.expect("result");
+        let icon = &result["serverInfo"]["icons"][0];
+        let src = icon["src"].as_str().expect("icon src");
+        assert!(src.starts_with("data:image/png;base64,"));
+        assert!(src.len() > 100);
+        assert_eq!(icon["mimeType"], "image/png");
     }
 }
