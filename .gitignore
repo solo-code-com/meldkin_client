@@ -93,3 +93,13 @@ tmp9n2i6nev/
 /target/
 **/*.rs.bk
 *.pdb
+
+# Wrangler local state/cache, contains Cloudflare account metadata
+.wrangler/
+**/.wrangler/
+# Local design drafts
+templates/
+# Stray duplicate icon at repo root
+/meldkin.ico
+# Host-specific operations notes: this repo is public, keep them local only
+.kilo/memory/local-ops.md
