@@ -1,5 +1,6 @@
-//! Security primitives: path guarding, secret redaction, and atomic file writes.
+//! Security primitives: path guarding, secret redaction, DPAPI protection, and atomic file writes.
 
 pub mod atomic_io;
+pub mod dpapi;
 pub mod path_guard;
 pub mod redactor;

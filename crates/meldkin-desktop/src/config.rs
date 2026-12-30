@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
@@ -55,6 +56,90 @@ pub struct DesktopConfig {
 
 fn default_smart_skill_enabled() -> bool {
     true
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct StoredDesktopConfig {
+    #[serde(default = "default_relay_url")]
+    pub relay_url: String,
+    #[serde(default = "default_device_id")]
+    pub device_id: String,
+    #[serde(default = "default_device_name")]
+    pub device_name: String,
+    #[serde(default)]
+    pub device_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_token_dpapi: Option<String>,
+    #[serde(default)]
+    pub skill_catalog_dirs: Vec<PathBuf>,
+    #[serde(default = "default_smart_skill_enabled")]
+    pub smart_skill_enabled: bool,
+}
+
+impl Default for StoredDesktopConfig {
+    fn default() -> Self {
+        Self {
+            relay_url: default_relay_url(),
+            device_id: default_device_id(),
+            device_name: default_device_name(),
+            device_token: String::new(),
+            device_token_dpapi: None,
+            skill_catalog_dirs: discover_skill_catalog_dirs(None),
+            smart_skill_enabled: default_smart_skill_enabled(),
+        }
+    }
+}
+
+fn to_stored(cfg: &DesktopConfig) -> StoredDesktopConfig {
+    let (device_token, device_token_dpapi) = if cfg!(windows) && !cfg.device_token.trim().is_empty()
+    {
+        if let Some(blob) = crate::security::dpapi::protect_secret(cfg.device_token.as_bytes()) {
+            (
+                String::new(),
+                Some(base64::engine::general_purpose::STANDARD.encode(blob)),
+            )
+        } else {
+            (cfg.device_token.clone(), None)
+        }
+    } else {
+        (cfg.device_token.clone(), None)
+    };
+
+    StoredDesktopConfig {
+        relay_url: cfg.relay_url.clone(),
+        device_id: cfg.device_id.clone(),
+        device_name: cfg.device_name.clone(),
+        device_token,
+        device_token_dpapi,
+        skill_catalog_dirs: cfg.skill_catalog_dirs.clone(),
+        smart_skill_enabled: cfg.smart_skill_enabled,
+    }
+}
+
+fn from_stored(stored: StoredDesktopConfig) -> DesktopConfig {
+    let device_token = if stored.device_token.is_empty() {
+        if let Some(ref encoded) = stored.device_token_dpapi {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .ok()
+                .and_then(|blob| crate::security::dpapi::unprotect_secret(&blob))
+                .and_then(|plain| String::from_utf8(plain).ok())
+                .unwrap_or_default()
+        } else {
+            String::new()
+        }
+    } else {
+        stored.device_token
+    };
+
+    DesktopConfig {
+        relay_url: stored.relay_url,
+        device_id: stored.device_id,
+        device_name: stored.device_name,
+        device_token,
+        skill_catalog_dirs: stored.skill_catalog_dirs,
+        smart_skill_enabled: stored.smart_skill_enabled,
+    }
 }
 
 impl Default for DesktopConfig {
@@ -254,8 +339,10 @@ impl StateStore {
     pub fn load_or_init(paths: AppPaths) -> Result<Arc<Self>, ConfigError> {
         paths.ensure_dirs()?;
 
-        let mut config: DesktopConfig = read_json_or_default(&paths.config_path())?;
-        let mut config_dirty = !paths.config_path().exists();
+        let stored: StoredDesktopConfig = read_json_or_default(&paths.config_path())?;
+        let legacy_plaintext_on_windows = cfg!(windows) && !stored.device_token.is_empty();
+        let mut config = from_stored(stored);
+        let mut config_dirty = !paths.config_path().exists() || legacy_plaintext_on_windows;
         if config.device_id.trim().is_empty() {
             config.device_id = default_device_id();
             config_dirty = true;
@@ -276,7 +363,7 @@ impl StateStore {
             }
         }
         if config_dirty {
-            save_json_atomic(&paths.config_path(), &config)?;
+            save_config(&paths.config_path(), &config)?;
         }
 
         let roots_file: RootsFile = read_json_or_default(&paths.roots_path())?;
@@ -437,7 +524,7 @@ impl StateStore {
             self.tool_ctx.set_smart_skill_enabled(smart);
         }
 
-        save_json_atomic(&self.paths.config_path(), &next)?;
+        save_config(&self.paths.config_path(), &next)?;
 
         {
             let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
@@ -470,7 +557,7 @@ impl StateStore {
         let mut next = self.config_snapshot();
         let prev = next.device_token.clone();
         next.device_token = token.trim().to_owned();
-        save_json_atomic(&self.paths.config_path(), &next)?;
+        save_config(&self.paths.config_path(), &next)?;
         {
             let mut guard = self.config.write().unwrap_or_else(|e| e.into_inner());
             *guard = next;
@@ -822,6 +909,17 @@ fn save_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), ConfigEr
     Ok(())
 }
 
+fn save_config(path: &Path, cfg: &DesktopConfig) -> Result<(), ConfigError> {
+    let stored = to_stored(cfg);
+    save_json_atomic(path, &stored)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1050,5 +1148,69 @@ mod tests {
         )
         .expect("search_code");
         assert!(hits["matches"].as_array().expect("hits").is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn device_token_is_dpapi_protected_on_disk_and_reloads() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+        let store = StateStore::load_or_init(paths.clone()).expect("load_or_init");
+
+        let tok_val = "tok_dpapi_test91";
+        store
+            .update_config(ConfigUpdate {
+                device_token: Some(tok_val.to_owned()),
+                ..Default::default()
+            })
+            .expect("update_config");
+
+        let raw = fs::read_to_string(paths.config_path()).expect("read config.json");
+        assert!(
+            !raw.contains(tok_val),
+            "config.json must not contain plaintext device_token on Windows"
+        );
+        assert!(
+            raw.contains("device_token_dpapi"),
+            "config.json must contain device_token_dpapi on Windows"
+        );
+
+        let reloaded = StateStore::load_or_init(paths).expect("reload");
+        assert_eq!(reloaded.config_snapshot().device_token, tok_val);
+    }
+
+    #[test]
+    fn legacy_plaintext_config_loads_and_preserves_device_token() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+        paths.ensure_dirs().expect("ensure_dirs");
+
+        let legacy_json = serde_json::json!({
+            "relay_url": DEFAULT_RELAY_URL,
+            "device_id": "11111111-1111-1111-1111-111111111111",
+            "device_name": "legacy-host",
+            "device_token": "tok_legacy_plaintext_123",
+            "skill_catalog_dirs": [],
+            "smart_skill_enabled": true
+        });
+        fs::write(
+            paths.config_path(),
+            serde_json::to_vec_pretty(&legacy_json).expect("json"),
+        )
+        .expect("write legacy config.json");
+
+        let store = StateStore::load_or_init(paths.clone()).expect("load legacy");
+        assert_eq!(
+            store.config_snapshot().device_token,
+            "tok_legacy_plaintext_123"
+        );
+
+        #[cfg(windows)]
+        {
+            let migrated_raw =
+                fs::read_to_string(paths.config_path()).expect("read migrated config.json");
+            assert!(!migrated_raw.contains("tok_legacy_plaintext_123"));
+            assert!(migrated_raw.contains("device_token_dpapi"));
+        }
     }
 }
