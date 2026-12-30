@@ -80,10 +80,11 @@ jobs:
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
         run: |
           set -e
+          set -o pipefail
           cd artifacts
           if [ -z "$UPDATE_SIGNING_KEY" ]; then echo 'UPDATE_SIGNING_KEY secret is missing'; exit 1; fi
           printf '%s' "$UPDATE_SIGNING_KEY" | base64 -d > /tmp/meldkin_update_key.pem
-          openssl pkeyutl -sign -rawin -inkey /tmp/meldkin_update_key.pem -in SHA256SUMS.txt -out SHA256SUMS.txt.sig
+          openssl pkeyutl -sign -rawin -inkey /tmp/meldkin_update_key.pem -in SHA256SUMS.txt | base64 -w0 > SHA256SUMS.txt.sig
           rm -f /tmp/meldkin_update_key.pem
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
