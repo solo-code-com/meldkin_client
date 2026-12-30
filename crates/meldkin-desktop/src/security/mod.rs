@@ -4,3 +4,4 @@ pub mod atomic_io;
 pub mod dpapi;
 pub mod path_guard;
 pub mod redactor;
+pub mod wincred;

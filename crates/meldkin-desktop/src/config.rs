@@ -94,7 +94,12 @@ impl Default for StoredDesktopConfig {
 fn to_stored(cfg: &DesktopConfig) -> StoredDesktopConfig {
     let (device_token, device_token_dpapi) = if cfg!(windows) && !cfg.device_token.trim().is_empty()
     {
-        if let Some(blob) = crate::security::dpapi::protect_secret(cfg.device_token.as_bytes()) {
+        let target = crate::security::wincred::credential_target(&cfg.device_id);
+        if crate::security::wincred::write_secret(&target, cfg.device_token.as_bytes()) {
+            (String::new(), None)
+        } else if let Some(blob) =
+            crate::security::dpapi::protect_secret(cfg.device_token.as_bytes())
+        {
             (
                 String::new(),
                 Some(base64::engine::general_purpose::STANDARD.encode(blob)),
@@ -117,21 +122,34 @@ fn to_stored(cfg: &DesktopConfig) -> StoredDesktopConfig {
     }
 }
 
+fn bytes_to_token_string(plain: Vec<u8>) -> Option<String> {
+    match String::from_utf8(plain) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            let mut bytes = err.into_bytes();
+            bytes.zeroize();
+            None
+        }
+    }
+}
+
 fn from_stored(stored: StoredDesktopConfig) -> DesktopConfig {
     let device_token = if stored.device_token.is_empty() {
-        if let Some(ref encoded) = stored.device_token_dpapi {
+        let keychain_token = if cfg!(windows) {
+            let target = crate::security::wincred::credential_target(&stored.device_id);
+            crate::security::wincred::read_secret(&target).and_then(bytes_to_token_string)
+        } else {
+            None
+        };
+
+        if let Some(token) = keychain_token {
+            token
+        } else if let Some(ref encoded) = stored.device_token_dpapi {
             base64::engine::general_purpose::STANDARD
                 .decode(encoded.trim())
                 .ok()
                 .and_then(|blob| crate::security::dpapi::unprotect_secret(&blob))
-                .and_then(|plain| match String::from_utf8(plain) {
-                    Ok(value) => Some(value),
-                    Err(err) => {
-                        let mut bytes = err.into_bytes();
-                        bytes.zeroize();
-                        None
-                    }
-                })
+                .and_then(bytes_to_token_string)
                 .unwrap_or_default()
         } else {
             String::new()
@@ -508,6 +526,11 @@ impl StateStore {
         }
 
         if update.clear_token {
+            if cfg!(windows) {
+                let _ = crate::security::wincred::delete_secret(
+                    &crate::security::wincred::credential_target(&next.device_id),
+                );
+            }
             next.device_token.zeroize();
             invalidate_pairing = true;
             self.token_epoch
@@ -1163,10 +1186,11 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn device_token_is_dpapi_protected_on_disk_and_reloads() {
+    fn device_token_is_protected_on_disk_and_reloads() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let paths = AppPaths::from_data_dir(tmp.path().join("data"));
         let store = StateStore::load_or_init(paths.clone()).expect("load_or_init");
+        let device_id = store.config_snapshot().device_id;
 
         let tok_val = "tok_dpapi_test91";
         store
@@ -1182,12 +1206,19 @@ mod tests {
             "config.json must not contain plaintext device_token on Windows"
         );
         assert!(
-            raw.contains("device_token_dpapi"),
-            "config.json must contain device_token_dpapi on Windows"
+            raw.contains("device_token_dpapi")
+                || crate::security::wincred::read_secret(
+                    &crate::security::wincred::credential_target(&device_id),
+                ) == Some(tok_val.as_bytes().to_vec()),
+            "token must be protected via DPAPI or Windows Credential Manager"
         );
 
         let reloaded = StateStore::load_or_init(paths).expect("reload");
         assert_eq!(reloaded.config_snapshot().device_token, tok_val);
+
+        let _ = crate::security::wincred::delete_secret(
+            &crate::security::wincred::credential_target(&device_id),
+        );
     }
 
     #[test]
@@ -1218,10 +1249,57 @@ mod tests {
 
         #[cfg(windows)]
         {
+            let device_id = "11111111-1111-1111-1111-111111111111";
             let migrated_raw =
                 fs::read_to_string(paths.config_path()).expect("read migrated config.json");
             assert!(!migrated_raw.contains("tok_legacy_plaintext_123"));
-            assert!(migrated_raw.contains("device_token_dpapi"));
+            assert!(
+                migrated_raw.contains("device_token_dpapi")
+                    || crate::security::wincred::read_secret(
+                        &crate::security::wincred::credential_target(device_id),
+                    ) == Some(b"tok_legacy_plaintext_123".to_vec()),
+            );
+
+            let reloaded = StateStore::load_or_init(paths).expect("reload legacy");
+            assert_eq!(
+                reloaded.config_snapshot().device_token,
+                "tok_legacy_plaintext_123"
+            );
+
+            let _ = crate::security::wincred::delete_secret(
+                &crate::security::wincred::credential_target(device_id),
+            );
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_keychain_clear_removes_credential() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = AppPaths::from_data_dir(tmp.path().join("data"));
+        let store = StateStore::load_or_init(paths).expect("load_or_init");
+        let target =
+            crate::security::wincred::credential_target(&store.config_snapshot().device_id);
+
+        let tok = "tok_keychain_clr";
+        store
+            .update_config(ConfigUpdate {
+                device_token: Some(tok.to_owned()),
+                ..Default::default()
+            })
+            .expect("set token");
+        assert_eq!(
+            crate::security::wincred::read_secret(&target),
+            Some(tok.as_bytes().to_vec())
+        );
+
+        store
+            .update_config(ConfigUpdate {
+                clear_token: true,
+                ..Default::default()
+            })
+            .expect("clear token");
+        assert_eq!(crate::security::wincred::read_secret(&target), None);
+        assert!(store.config_snapshot().device_token.is_empty());
     }
 }
