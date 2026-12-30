@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::watch;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::paths::{AppPaths, PathError};
 use crate::security::atomic_io::write_file_atomic;
@@ -123,7 +124,14 @@ fn from_stored(stored: StoredDesktopConfig) -> DesktopConfig {
                 .decode(encoded.trim())
                 .ok()
                 .and_then(|blob| crate::security::dpapi::unprotect_secret(&blob))
-                .and_then(|plain| String::from_utf8(plain).ok())
+                .and_then(|plain| match String::from_utf8(plain) {
+                    Ok(value) => Some(value),
+                    Err(err) => {
+                        let mut bytes = err.into_bytes();
+                        bytes.zeroize();
+                        None
+                    }
+                })
                 .unwrap_or_default()
         } else {
             String::new()
@@ -500,17 +508,19 @@ impl StateStore {
         }
 
         if update.clear_token {
-            next.device_token.clear();
+            next.device_token.zeroize();
             invalidate_pairing = true;
             self.token_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        } else if let Some(token) = update.device_token {
-            let trimmed = token.trim();
+        } else if let Some(mut token) = update.device_token {
+            let trimmed = token.trim().to_owned();
+            token.zeroize();
             if !trimmed.is_empty() {
                 invalidate_pairing = true;
                 self.token_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                next.device_token = trimmed.to_owned();
+                next.device_token.zeroize();
+                next.device_token = trimmed;
             }
         }
 
@@ -556,6 +566,7 @@ impl StateStore {
     pub fn persist_device_token_silent(&self, token: &str) -> Result<String, ConfigError> {
         let mut next = self.config_snapshot();
         let prev = next.device_token.clone();
+        next.device_token.zeroize();
         next.device_token = token.trim().to_owned();
         save_config(&self.paths.config_path(), &next)?;
         {

@@ -42,6 +42,11 @@ pub fn protect_secret(plain: &[u8]) -> Option<Vec<u8>> {
 
     let slice = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
     let vec = slice.to_vec();
+    if output.cbData > 0 {
+        unsafe {
+            std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
+        }
+    }
     unsafe {
         LocalFree(output.pbData as _);
     }
@@ -82,6 +87,11 @@ pub fn unprotect_secret(blob: &[u8]) -> Option<Vec<u8>> {
 
     let slice = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize) };
     let vec = slice.to_vec();
+    if output.cbData > 0 {
+        unsafe {
+            std::ptr::write_bytes(output.pbData, 0, output.cbData as usize);
+        }
+    }
     unsafe {
         LocalFree(output.pbData as _);
     }
