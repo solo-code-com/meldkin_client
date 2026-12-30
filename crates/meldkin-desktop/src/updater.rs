@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -15,7 +17,9 @@ pub const RELEASES_API_URL: &str =
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const MAX_SHA256SUMS_BYTES: usize = 64 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 4096;
 const MAX_INSTALLER_BYTES: usize = 150 * 1024 * 1024;
+const UPDATE_MANIFEST_PUBLIC_KEY_B64: &str = "GxvYdop5YbF5wLwbh5x3N0dqJBHbTSy2p0jQC6wOIMA=";
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -225,6 +229,22 @@ pub fn parse_sha256_for_asset(sums_text: &str, target_name: &str) -> Option<Stri
     None
 }
 
+/// Verifies `manifest` bytes against a base64-encoded Ed25519 `signature_b64` using the embedded public key.
+pub fn verify_update_manifest_signature(manifest: &[u8], signature_b64: &str) -> bool {
+    let Ok(pubkey_bytes) = STANDARD.decode(UPDATE_MANIFEST_PUBLIC_KEY_B64) else {
+        return false;
+    };
+    let Ok(sig_bytes) = STANDARD.decode(signature_b64.trim()) else {
+        return false;
+    };
+    if pubkey_bytes.len() != 32 || sig_bytes.len() != 64 {
+        return false;
+    }
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, &pubkey_bytes)
+        .verify(manifest, &sig_bytes)
+        .is_ok()
+}
+
 /// Verifies `bytes` against `expected_hex` in constant time.
 pub fn verify_sha256_bytes(bytes: &[u8], expected_hex: &str) -> bool {
     let mut hasher = Sha256::new();
@@ -277,6 +297,30 @@ pub async fn download_and_launch_update() -> Result<(UpdateInfo, PathBuf, Update
     }
     let sums_bytes =
         read_response_bounded(sums_resp, MAX_SHA256SUMS_BYTES, "SHA256SUMS.txt").await?;
+
+    let sig_url = format!("{sha_url}.sig");
+    if !is_allowed_github_url(&sig_url) {
+        return Err("missing SHA256SUMS.txt.sig asset in release".to_owned());
+    }
+    let sig_resp = client
+        .get(&sig_url)
+        .send()
+        .await
+        .map_err(|err| format!("failed to download SHA256SUMS.txt.sig: {err}"))?;
+    if !sig_resp.status().is_success() {
+        return Err(format!(
+            "SHA256SUMS.txt.sig download returned HTTP {}",
+            sig_resp.status()
+        ));
+    }
+    let sig_bytes =
+        read_response_bounded(sig_resp, MAX_SIGNATURE_BYTES, "SHA256SUMS.txt.sig").await?;
+    let sig_text = String::from_utf8(sig_bytes)
+        .map_err(|_| "SHA256SUMS.txt.sig is not valid UTF-8".to_owned())?;
+    if !verify_update_manifest_signature(&sums_bytes, sig_text.trim()) {
+        return Err("update manifest signature verification failed".to_owned());
+    }
+
     let sums_text = String::from_utf8(sums_bytes)
         .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_owned())?;
     let expected_hash = parse_sha256_for_asset(&sums_text, asset_name)
@@ -403,5 +447,23 @@ mod tests {
         assert!(is_safe_asset_name("Meldkin_0.1.1_x64-setup.exe"));
         assert!(!is_safe_asset_name("../Meldkin.exe"));
         assert!(!is_safe_asset_name("sub/Meldkin.exe"));
+    }
+
+    #[test]
+    fn update_manifest_signature_accepts_valid_and_rejects_tampered() {
+        let valid_msg = b"Meldkin update manifest signature test v1";
+        let valid_sig =
+            "PxvSLC78vTimsoEWWVJ2G+3+VoTRncYZZF9AGeiUKByVwEXCxhOP6sMsXg3IqJIKpHFcIY1Yujet+05v/I+qAA==";
+        assert!(verify_update_manifest_signature(valid_msg, valid_sig));
+
+        let mut tampered_msg = valid_msg.to_vec();
+        tampered_msg.push(b'!');
+        assert!(!verify_update_manifest_signature(&tampered_msg, valid_sig));
+
+        assert!(!verify_update_manifest_signature(valid_msg, "AAAA"));
+        assert!(!verify_update_manifest_signature(
+            valid_msg,
+            "not-valid-base64!!!"
+        ));
     }
 }

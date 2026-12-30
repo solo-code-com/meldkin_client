@@ -17,6 +17,7 @@ ignore.workspace = true
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+ring = "0.17"
 rust-embed.workspace = true
 rustls.workspace = true
 serde.workspace = true
