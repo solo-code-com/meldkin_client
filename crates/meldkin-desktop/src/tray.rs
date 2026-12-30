@@ -184,7 +184,9 @@ mod tests {
         let rgba = build_tray_rgba_icon();
         assert_eq!(rgba.len(), (ICON_SIZE * ICON_SIZE * 4) as usize);
         assert!(rgba
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[0] == 0x10 && px[1] == 0xB9 && px[2] == 0x81));
     }
 }
