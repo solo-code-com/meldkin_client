@@ -1044,6 +1044,8 @@ mod tests {
             false,
             None,
             None,
+            None,
+            None,
             &cancel,
         )
         .expect("search_code");

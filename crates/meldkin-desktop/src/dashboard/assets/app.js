@@ -14,6 +14,7 @@
   let selectedInboxContent = '';
   let lastRootsRevision = null;
   let lastConfigRevision = null;
+  let sseConnected = false;
   const dirtyConfigFields = new Set();
   const CONFIG_EDITABLE_IDS = ['cfg-device-name', 'cfg-relay-url', 'cfg-device-token', 'skill-dirs-input'];
 
@@ -111,8 +112,7 @@
     });
   }
 
-  async function loadStatus() {
-    const s = await api('/api/status');
+  function applyStatus(s) {
     isKilled = Boolean(s.killed);
     const conn = s.connection_state || 'offline';
 
@@ -147,6 +147,73 @@
     }
     if (configChanged) {
       loadConfig(false).catch(() => {});
+    }
+  }
+
+  async function loadStatus() {
+    applyStatus(await api('/api/status'));
+  }
+
+  async function startStatusStream() {
+    if (typeof fetch !== 'function' || typeof TextDecoder !== 'function') {
+      sseConnected = false;
+      return;
+    }
+
+    let shouldRetry = true;
+    try {
+      const response = await fetch('/api/events', {
+        headers: {
+          'x-dashboard-token': token,
+          Accept: 'text/event-stream',
+        },
+        cache: 'no-store',
+      });
+      if (!response.body || typeof response.body.getReader !== 'function') {
+        shouldRetry = false;
+        return;
+      }
+      if (!response.ok) {
+        throw new Error(`SSE HTTP ${response.status}`);
+      }
+
+      sseConnected = true;
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, '\n');
+
+        let sepIndex;
+        while ((sepIndex = buffer.indexOf('\n\n')) !== -1) {
+          const rawEvent = buffer.slice(0, sepIndex);
+          buffer = buffer.slice(sepIndex + 2);
+
+          const lines = rawEvent.split('\n');
+          for (const line of lines) {
+            if (!line.startsWith('data: ')) continue;
+            const jsonText = line.slice(6).trim();
+            if (!jsonText) continue;
+            try {
+              applyStatus(JSON.parse(jsonText));
+            } catch (_) {
+              // Ignore malformed SSE frame and continue reading stream.
+            }
+          }
+        }
+      }
+    } catch (_) {
+      // Fall back to polling until the next SSE reconnect attempt.
+    } finally {
+      sseConnected = false;
+      if (shouldRetry) {
+        setTimeout(() => {
+          startStatusStream().catch(() => {});
+        }, 2000);
+      }
     }
   }
 
@@ -1167,8 +1234,9 @@
       window.history.replaceState({}, '', '/');
     }
     checkForUpdates(false).catch(() => {});
+    startStatusStream();
     setInterval(() => {
-      loadStatus().catch(() => {});
+      if (!sseConnected) loadStatus().catch(() => {});
     }, 3000);
   }
 

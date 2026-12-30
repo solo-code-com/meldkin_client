@@ -548,6 +548,10 @@ impl ToolDispatcher {
                     #[serde(default)]
                     case_sensitive: bool,
                     max_results: Option<usize>,
+                    #[serde(default)]
+                    context_lines: Option<usize>,
+                    #[serde(default)]
+                    max_line_chars: Option<usize>,
                 }
                 let args: Args = parse_args(arguments)?;
                 let guard = ctx.guard_snapshot();
@@ -560,6 +564,8 @@ impl ToolDispatcher {
                         args.is_regex,
                         args.case_sensitive,
                         args.max_results,
+                        args.context_lines,
+                        args.max_line_chars,
                         allowed_roots.as_deref(),
                         &cancel,
                     )
@@ -571,6 +577,8 @@ impl ToolDispatcher {
                 struct Args {
                     root: String,
                     path: String,
+                    #[serde(default)]
+                    max_results: Option<usize>,
                 }
                 let args: Args = parse_args(arguments)?;
                 let guard = ctx.guard_snapshot();
@@ -579,6 +587,7 @@ impl ToolDispatcher {
                         &guard,
                         &args.root,
                         &args.path,
+                        args.max_results,
                         allowed_roots.as_deref(),
                     )
                 })

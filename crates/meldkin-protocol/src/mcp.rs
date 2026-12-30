@@ -91,7 +91,8 @@ pub fn all_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "root": { "type": "string", "description": "Configured root alias or ID." },
-                    "path": { "type": "string", "description": "Relative file path." }
+                    "path": { "type": "string", "description": "Relative file path." },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 500 }
                 },
                 "required": ["root", "path"],
                 "additionalProperties": false
@@ -165,7 +166,8 @@ pub fn all_tools() -> Vec<ToolDefinition> {
                 "type": "object",
                 "properties": {
                     "root": { "type": "string", "description": "Configured root alias or ID." },
-                    "path": { "type": "string", "description": "Relative file path." }
+                    "path": { "type": "string", "description": "Relative file path." },
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 500 }
                 },
                 "required": ["root", "path"],
                 "additionalProperties": false
@@ -184,7 +186,9 @@ pub fn all_tools() -> Vec<ToolDefinition> {
                     "path": { "type": "string", "description": "Optional relative subdirectory." },
                     "is_regex": { "type": "boolean" },
                     "case_sensitive": { "type": "boolean" },
-                    "max_results": { "type": "integer", "minimum": 1, "maximum": 500 }
+                    "max_results": { "type": "integer", "minimum": 1, "maximum": 500 },
+                    "context_lines": { "type": "integer", "minimum": 0, "maximum": 3 },
+                    "max_line_chars": { "type": "integer", "minimum": 40, "maximum": 400 }
                 },
                 "required": ["root", "query"],
                 "additionalProperties": false

@@ -1,13 +1,15 @@
 //! Embedded Axum local dashboard bound strictly to `127.0.0.1`.
 
+use std::convert::Infallible;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Request, State};
-use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, HOST, ORIGIN};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -108,6 +110,7 @@ impl DashboardState {
 pub fn build_router(state: DashboardState) -> Router {
     let api_routes = Router::new()
         .route("/status", get(get_status))
+        .route("/events", get(get_events))
         .route("/kill-switch", post(post_kill_switch))
         .route("/config", get(get_config).post(post_config))
         .route("/feedback", post(post_feedback))
@@ -311,10 +314,10 @@ struct StatusResponse {
     skills_enabled: u32,
 }
 
-async fn get_status(State(state): State<DashboardState>) -> Json<StatusResponse> {
+fn status_snapshot(state: &DashboardState) -> StatusResponse {
     let connection_state = *state.relay_state_rx.borrow();
     let (roots_count, skills_enabled) = state.store.tool_context().roots_and_skills_counts();
-    Json(StatusResponse {
+    StatusResponse {
         connection_state,
         killed: state.kill_switch.is_killed(),
         endpoint_url: DEFAULT_MCP_ENDPOINT,
@@ -322,7 +325,47 @@ async fn get_status(State(state): State<DashboardState>) -> Json<StatusResponse>
         roots_revision: state.store.roots_revision(),
         config_revision: state.store.config_revision(),
         skills_enabled,
-    })
+    }
+}
+
+async fn get_status(State(state): State<DashboardState>) -> Json<StatusResponse> {
+    Json(status_snapshot(&state))
+}
+
+async fn get_events(State(state): State<DashboardState>) -> Response {
+    let config_rx = state.store.subscribe_config();
+    let sse_stream = futures_util::stream::unfold(
+        (state, config_rx, true),
+        |(state, mut config_rx, is_first)| async move {
+            if !is_first {
+                tokio::select! {
+                    res = config_rx.changed() => {
+                        if res.is_err() {
+                            // Avoid busy-looping if the config watch sender is dropped.
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                        }
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                }
+            }
+            let payload =
+                serde_json::to_string(&status_snapshot(&state)).unwrap_or_else(|_| "{}".to_owned());
+            let frame = format!("event: status\ndata: {payload}\n\n");
+            Some((
+                Ok::<Bytes, Infallible>(Bytes::from(frame)),
+                (state, config_rx, false),
+            ))
+        },
+    );
+
+    let mut resp = Response::new(Body::from_stream(sse_stream));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
 }
 
 #[derive(Deserialize)]
@@ -3701,5 +3744,53 @@ mod tests {
             .expect("req");
         let no_headers_resp = app.oneshot(no_headers_req).await.expect("resp");
         assert_eq!(no_headers_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn events_sse_requires_token_and_emits_initial_status_frame() {
+        use futures_util::StreamExt;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let state = make_test_state(tmp.path());
+        let app = build_router(state.clone());
+
+        let unauth_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/events")
+            .header(HOST, "127.0.0.1:18099")
+            .body(Body::empty())
+            .expect("req");
+        let unauth_resp = app.clone().oneshot(unauth_req).await.expect("resp");
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let ok_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/events")
+            .header(HOST, "127.0.0.1:18099")
+            .header(TOKEN_HEADER, state.token.as_str())
+            .body(Body::empty())
+            .expect("req");
+        let resp = app.oneshot(ok_req).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let content_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            content_type.starts_with("text/event-stream"),
+            "unexpected content-type: {content_type}"
+        );
+
+        let mut stream = resp.into_body().into_data_stream();
+        let first_chunk = tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .expect("timed out waiting for initial SSE chunk")
+            .expect("stream ended before first chunk")
+            .expect("chunk error");
+        let text = String::from_utf8(first_chunk.to_vec()).expect("utf8");
+        assert!(text.contains("event: status"), "missing event line: {text}");
+        assert!(text.contains("data: "), "missing data line: {text}");
     }
 }
